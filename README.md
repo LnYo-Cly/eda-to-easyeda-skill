@@ -1,176 +1,160 @@
 # eda-to-easyeda-skill
 
-**English** | [简体中文](#简体中文)
+**English** | [简体中文](README.zh-CN.md)
 
-An AI Agent Skill and zero-dependency conversion pipeline that batch-converts external EDA schematics & PCBs (**Altium Designer, Protel, KiCad, EAGLE, PADS, LTspice, OrCAD/Allegro ASCII**) into **EasyEDA Pro / JLCEDA Pro (嘉立创EDA专业版)** projects (`.eprj3`, `.epro2`) and **CBB reuse modules** (`cbb_project: true`) — complete with automated verification and an offline HTML review dashboard.
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
+[![Platform: Windows | macOS | Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#requirements)
+[![Dependencies: Zero Python / Zero Node](https://img.shields.io/badge/Runtime-Zero%20Python%20%7C%20Zero%20Node-brightgreen.svg)](#requirements)
 
-- **Zero Python, Zero Node.js required** — native Windows PowerShell (compatible with both **PowerShell 5.1** and **PowerShell 7**) and macOS/Linux **Bash**.
-- **Works with both editions** — auto-detects `easyeda-pro` (international) and `lceda-pro` (mainland China).
-- **Production-hardened against real conversion pitfalls** — solves client read-whitelist staging, paired Schematic↔PCB Board binding, Windows 260-char `MAX_PATH` limits, legacy `.Sch` OLE2 auto-upgrade, and EAGLE vs. Allegro `.brd` disambiguation.
-- **Agent-ready (`SKILL.md`)** — works with Claude Code, Codex CLI, Cursor, Antigravity, OpenCode, and any `SKILL.md`-compatible agent, or directly from the terminal.
+An AI Agent Skill and zero-dependency batch conversion pipeline that converts external EDA schematics & PCBs (**Altium Designer, Protel, KiCad, EAGLE, PADS, LTspice, OrCAD/Allegro ASCII**) into **EasyEDA Pro / JLCEDA Pro** projects (`.eprj3`, `.epro2`) and **CBB reuse modules** (`cbb_project: true`), complete with automated Board-binding repair, optional DRC auditing, and an offline HTML review dashboard.
 
 ---
 
-## English
+## Installation
 
-### Why This Skill Exists
+### Option 1: One-Command Install via `skills` CLI (Recommended)
 
-Asking an LLM to drive raw EDA CLI commands from scratch on a batch of 20+ boards burns tokens and repeatedly hits subtle pitfalls (filesystem whitelists, unbound PCBs after sequential import, `MAX_PATH` failures on Windows, unclosed headless windows).
-
-This skill follows **Deterministic Spine + AI at the Edges**:
-1. **Deterministic scripts (`0 tokens`)** handle extraction, format detection, conversion, Board binding, CBB packaging (`cbb_project: true`), client-side verification, and reporting.
-2. **The AI Agent** handles intent confirmation, exception diagnosis (e.g., Cadence binary files or missing PCBs), and optional value-add tasks (visual QA, LCSC BOM matching, CBB ports, DRC).
-
-### Supported Formats
-
-| External EDA | File Extensions | Behavior |
-| :--- | :--- | :--- |
-| **Altium Designer** | `.SchDoc`, `.PcbDoc`, legacy OLE2 `.Sch` | Auto-imports SCH + PCB into one project & binds them to the same Board |
-| **Protel** | Legacy ASCII `.Sch`, `.Pcb` | Imported via `Protel` |
-| **KiCad** | `.kicad_pro`, `.kicad_sch`, `.kicad_pcb` | Zipped cleanly and imported via `KiCad` |
-| **EAGLE** | `.sch`, `.brd` | Magic-byte verified as EAGLE (not Allegro) and imported via `EAGLE` |
-| **PADS** | `.asc`, `.pcb` | Imported via `PADS` |
-| **LTspice** | `.asc` (`Version 4` header) | Auto-distinguished from PADS `.asc` and imported via `LTspice` |
-| **OrCAD / Allegro (ASCII)** | `.edf`, `.edif`, `.xml`, `.ebrd`, `.edra`, `.alg` | Packaged and imported via `OrCAD` / `Allegro` |
-| **OrCAD / Allegro (Binary)** | Raw `.DSN`, `.brd` | Safely flagged `BLOCKED_CADENCE_BINARY` with official ASCII pre-export instructions |
-| **EasyEDA / JLCEDA** | `.epro`, `.epro2` | Re-imported / converted to CBB |
-
-### Requirements
-
-| Requirement | Details |
-| :--- | :--- |
-| **EasyEDA Pro / JLCEDA Pro desktop client** | **v4.1.70+** (v4.1.118+ recommended), running in Half-Offline or Offline mode. Download: [easyeda.com](https://easyeda.com/page/download) / [lceda.cn](https://lceda.cn/page/download) |
-| **Shell runtime** | **Windows**: built-in PowerShell 5.1 or PowerShell 7 (no Python/Node needed). **macOS/Linux**: Bash + `zip`/`unzip` + `python3` or `perl` |
-| **Optional** | `7z` (only for `.7z` archives); local [easyeda-viewer](https://github.com/easyeda/easyeda-viewer) + Node.js (only for headless PNG preview rendering) |
-
-### Installation
-
-Copy or clone this repository into your AI agent's skills directory:
+Works automatically with **Claude Code, Codex CLI, Cursor, Antigravity, OpenCode**, and any Agent Skills-compatible client:
 
 ```bash
+npx skills add LnYo-Cly/eda-to-easyeda-skill
+```
+
+### Option 2: Let Your AI Agent Install It Automatically
+
+Copy and paste this prompt directly to your AI coding agent (Claude Code, Cursor, Codex, Antigravity, etc.):
+
+```text
+Install the eda-to-easyeda skill from https://github.com/LnYo-Cly/eda-to-easyeda-skill
+by running `npx skills add LnYo-Cly/eda-to-easyeda-skill` (if npx is unavailable, git clone
+the repository into my agent's skills directory as `eda-to-easyeda`). Once installed, run its
+`-Doctor` / `--doctor` check to verify my local EasyEDA Pro / JLCEDA Pro CLI setup.
+```
+
+### Option 3: Manual Install (`git clone` or Download ZIP)
+
+```bash
+# Universal (.agents — Antigravity, Codex, OpenCode, etc.)
+git clone https://github.com/LnYo-Cly/eda-to-easyeda-skill.git ~/.agents/skills/eda-to-easyeda
+
 # Claude Code
 git clone https://github.com/LnYo-Cly/eda-to-easyeda-skill.git ~/.claude/skills/eda-to-easyeda
 
-# Universal / Antigravity / Codex (.agents)
-git clone https://github.com/LnYo-Cly/eda-to-easyeda-skill.git ~/.agents/skills/eda-to-easyeda
+# Cursor (project-level)
+git clone https://github.com/LnYo-Cly/eda-to-easyeda-skill.git .cursor/skills/eda-to-easyeda
 ```
 
-Then simply tell your AI agent:
-> *"Convert all EDA projects inside `./my-boards.zip` into EasyEDA Pro CBB modules and generate a verification report."*
+Or download the ZIP directly from GitHub (<https://github.com/LnYo-Cly/eda-to-easyeda-skill/archive/refs/heads/main.zip>) and extract it into your agent's `skills/eda-to-easyeda` folder.
 
-### Standalone CLI Usage (Without an AI Agent)
+---
 
-**Windows (PowerShell 5.1 or PowerShell 7):**
+## Quick Start (Prompting Your AI Agent)
+
+Once installed, talk to your AI agent naturally:
+
+- **Batch convert a zip / 7z / folder into CBB modules:**
+  > *"Convert all EDA projects inside `./boards.zip` to EasyEDA Pro CBB modules and generate a verification report and dashboard."*
+- **Convert + run DRC audit:**
+  > *"Convert `./my-altium-board` to EasyEDA Pro CBB with `--drc` enabled and summarize any schematic or PCB DRC errors."*
+- **Patch existing `.epro2` files into CBB modules (instant, no client launch):**
+  > *"Batch convert all `.epro2` files in `./exports` to CBB modules (`cbb_project: true`) using `--cbb-only`."*
+
+---
+
+## Standalone CLI Usage (Without an AI Agent)
+
+**Windows (compatible with both PowerShell 5.1 and PowerShell 7+):**
 
 ```powershell
-# 1-second environment check
+# 1. 1-second environment diagnostics
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" -Doctor
 
-# Full batch conversion + CBB + optional DRC audit + resume
+# 2. Batch convert + CBB + optional DRC + resume
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
   -InputPath "C:\path\to\boards.zip" `
   -OutputDir "C:\path\to\out" `
   -Cbb -RunDrc -Resume
 
-# Ultra-fast direct .epro2 -> CBB .epro2 patcher (no client launch needed)
+# 3. Direct .epro2 -> CBB .epro2 batch patcher (no client launch required)
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
   -CbbOnly -InputPath "C:\path\to\existing_epro2_dir" -OutputDir "C:\path\to\out"
 ```
 
-**macOS / Linux:**
+**macOS / Linux (Bash 3.2+):**
 
 ```bash
-# 1-second environment check
+# 1. 1-second environment diagnostics
 bash ./scripts/convert.sh --doctor
 
-# Full batch conversion + CBB + optional DRC audit + resume
+# 2. Batch convert + CBB + optional DRC + resume
 bash ./scripts/convert.sh \
   --input "/path/to/boards.zip" \
   --output "/path/to/out" \
   --cbb --drc --resume
 
-# Ultra-fast direct .epro2 -> CBB .epro2 patcher (no client launch needed)
+# 3. Direct .epro2 -> CBB .epro2 batch patcher (no client launch required)
 bash ./scripts/convert.sh \
   --cbb-only --input "/path/to/existing_epro2_dir" --output "/path/to/out"
 ```
 
-### Output Structure
+---
+
+## Supported External EDA Formats
+
+| External EDA | File Extensions | Behavior |
+| :--- | :--- | :--- |
+| **Altium Designer** | `.SchDoc`, `.PcbDoc`, legacy OLE2 `.Sch` | Imports SCH + PCB into one project & binds both to the same Board |
+| **Protel** | Legacy ASCII `.Sch`, `.Pcb` | Imported via `Protel` |
+| **KiCad** | `.kicad_pro`, `.kicad_sch`, `.kicad_pcb` | Packaged cleanly and imported via `KiCad` |
+| **EAGLE** | `.sch`, `.brd` | Magic-byte verified as EAGLE (disambiguated from Allegro `.brd`) |
+| **PADS** | `.asc`, `.pcb` | Imported via `PADS` |
+| **LTspice** | `.asc` (`Version 4` header) | Auto-distinguished from PADS `.asc` and imported via `LTspice` |
+| **OrCAD / Allegro (ASCII)** | `.edf`, `.edif`, `.xml`, `.ebrd`, `.edra`, `.alg` | Packaged and imported via `OrCAD` / `Allegro` |
+| **OrCAD / Allegro (Binary)** | Raw binary `.DSN`, `.brd` | Safely flagged `BLOCKED_CADENCE_BINARY` with official ASCII pre-export steps |
+| **EasyEDA / JLCEDA** | `.epro`, `.epro2` | Re-imported or patched directly into CBB (`--cbb-only`) |
+
+---
+
+## Why This Skill Exists
+
+Driving raw EDA CLI commands from scratch with an LLM on a batch of 20+ boards wastes tokens and repeatedly hits subtle pitfalls. This skill follows **Deterministic Spine + AI at the Edges**:
+
+- **Zero-token deterministic scripts** handle recursive extraction, format/magic-byte detection, client read-whitelist staging, Windows 260-char `MAX_PATH` protection, paired Schematic↔PCB Board binding repair, `project2.json` CBB patching (`cbb_project: true`), client-side re-import verification, optional SCH/PCB DRC checks, and HTML dashboard generation.
+- **Your AI Agent** handles intent confirmation, exception diagnosis (missing PCBs, Cadence binaries, DRC findings), and optional hardware follow-up tasks.
+
+---
+
+## Requirements
+
+| Item | Requirement |
+| :--- | :--- |
+| **EasyEDA Pro / JLCEDA Pro desktop client** | **v4.1.70+** (v4.1.118+ recommended), running in Half-Offline or Offline mode. Auto-detects both `easyeda-pro` ([easyeda.com](https://easyeda.com/page/download)) and `lceda-pro` ([lceda.cn](https://lceda.cn/page/download)). |
+| **Shell runtime** | **Windows**: built-in PowerShell 5.1 or PowerShell 7+ (no Python/Node needed). **macOS / Linux**: Bash + `zip` / `unzip` + `python3` / `node` / `jq`. |
+| **Optional** | `7z` (only when passing `.7z` archives directly); local [easyeda-viewer](https://github.com/easyeda/easyeda-viewer) + Node.js (only for headless PNG preview rendering via `-ViewerDir` / `--viewer-dir`). |
+
+---
+
+## Output Structure
 
 ```text
 <output_dir>/
-├── REPORT.md                 # Markdown conversion & verification summary table
-├── dashboard.html            # Self-contained offline review dashboard
-├── conversion_report.json    # Machine-readable audit log
+├── REPORT.md                 # Markdown conversion, CBB, and DRC summary table
+├── dashboard.html            # Self-contained offline visual review dashboard
+├── conversion_report.json    # Machine-readable audit log (also powers --resume)
 ├── sources/                  # Normalized extracted source tree
 └── output/
     ├── eprj3/<group>/<id>/   # EasyEDA Pro folder projects (PCB bound to Board)
     ├── epro2/<group>/<id>.epro2
     ├── cbb/<group>/<id>_CBB.epro2   # CBB reuse modules (cbb_project: true)
-    └── preview/<group>/      # Optional PNG previews (when --viewer-dir is provided)
+    └── preview/<group>/      # Optional PNG previews (when --viewer-dir is set)
 ```
 
-To inspect any `.epro2` or `_CBB.epro2` in your browser with zero uploads, drag it into [easyeda.github.io/easyeda-viewer](https://easyeda.github.io/easyeda-viewer/) or a local build of [easyeda/easyeda-viewer](https://github.com/easyeda/easyeda-viewer).
+Preview any `.epro2` or `_CBB.epro2` locally in your browser (zero uploads) with [easyeda.github.io/easyeda-viewer](https://easyeda.github.io/easyeda-viewer/).
 
----
+## Related Official Projects
 
-## 简体中文
-
-面向 AI Agent 与硬件工程师的 **外部 EDA → 嘉立创EDA专业版 / CBB 复用模块** 零依赖批量转化 Skill。支持自动识别并转换 **Altium Designer、Protel、KiCad、EAGLE、PADS、LTspice、OrCAD/Allegro ASCII** 等格式，输出 `.eprj3`、`.epro2`、CBB `.epro2`（`cbb_project: true`）以及完整验收报告与离线 HTML 看板。
-
-### 核心特点
-
-- **真正零依赖（无需 Python、无需 Node.js）**：Windows 使用系统自带 PowerShell（同时兼容 **PS 5.1** 与 **PS 7**），macOS / Linux 使用 Bash；只需本机安装嘉立创EDA专业版（`lceda-pro`）或海外版（`easyeda-pro`）桌面客户端（≥ V4.1.70）。
-- **已内置解决全部实测工程坑点**：
-  - 自动处理客户端 `projects/` 读文件白名单与纯文件名约束，结束后自动清理临时目录；
-  - 自动修复顺序导入 `.SchDoc` + `.PcbDoc` 后 PCB 未绑定到同一 `Board` 的问题（同步修正 `.eprj3`、`.epcb2` 与 `.epro2` 内的 `.epru`）；
-  - 自动生成 CBB（修改 `project2.json` 中 `cbb_project: true`）并通过客户端 `extractProjectInfo` 与回导接口双重校验；
-  - 自动规避 Windows 260 字符 `MAX_PATH` 限制、自动将旧版二进制 `.Sch` 按 `.SchDoc` 导入、自动通过文件魔数区分 EAGLE `.brd` 与 Cadence Allegro `.brd`；
-  - 全程复用单个无头 CLI 会话并在结束时自动销毁，绝不干扰用户已打开的客户端窗口。
-
-### 安装为 AI Skill
-
-将本仓库克隆到对应 AI 工具的技能目录即可：
-
-```bash
-# 通用路径（Antigravity / Codex 等）
-git clone https://github.com/LnYo-Cly/eda-to-easyeda-skill.git ~/.agents/skills/eda-to-easyeda
-
-# Claude Code
-git clone https://github.com/LnYo-Cly/eda-to-easyeda-skill.git ~/.claude/skills/eda-to-easyeda
-```
-
-安装后直接对 AI 说：
-> “帮我把这个压缩包/目录里的工程批量转成嘉立创EDA专业版 CBB 复用模块，并出验收报告。”
-
-### 命令行直接运行
-
-**Windows（PowerShell 5.1 / 7 通用）：**
-
-```powershell
-# 1 秒环境体检
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" -Doctor
-
-# 全量批量转换 + CBB + 可选 DRC 体检 + 断点续传
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
-  -InputPath "D:\boards.zip" -OutputDir "D:\out" -Cbb -RunDrc -Resume
-
-# 已有 .epro2 极速批量转 CBB（无需启动客户端）
-powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
-  -CbbOnly -InputPath "D:\epro2_dir" -OutputDir "D:\out"
-```
-
-**macOS / Linux：**
-
-```bash
-bash ./scripts/convert.sh --doctor
-bash ./scripts/convert.sh --input /path/to/boards.zip --output /path/to/out --cbb --drc --resume
-bash ./scripts/convert.sh --cbb-only --input /path/to/epro2_dir --output /path/to/out
-```
-
-### 相关官方项目
-
-- [easyeda/easyeda-cli-skill](https://github.com/easyeda/easyeda-cli-skill) — 官方 EasyEDA Pro CLI 通用技能包
-- [easyeda/easyeda-viewer](https://github.com/easyeda/easyeda-viewer) — 官方离线单文件工程预览器（在线本地渲染版：[easyeda.github.io/easyeda-viewer](https://easyeda.github.io/easyeda-viewer/)）
+- [easyeda/easyeda-cli-skill](https://github.com/easyeda/easyeda-cli-skill) — Official EasyEDA Pro CLI agent skill
+- [easyeda/easyeda-viewer](https://github.com/easyeda/easyeda-viewer) — Official offline single-file EasyEDA Pro viewer
 
 ## License
 
