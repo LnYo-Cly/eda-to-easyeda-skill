@@ -1,0 +1,15 @@
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Local test outputs & temporary staging
+output/
+tmp/
+_test_*/
+*.epro2
+*.eprj3
+*.png
+*.log
