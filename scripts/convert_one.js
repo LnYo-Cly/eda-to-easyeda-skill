@@ -190,6 +190,82 @@ if (action === 'verify_cbb') {
         schPages: b.schematic && Array.isArray(b.schematic.page) ? b.schematic.page.length : 0,
         hasPcb: Boolean(b.pcb),
       }));
+
+      // Optional SCH & PCB DRC audit on the verified Board-bound project
+      if (args.runDrc && boards && boards.length > 0) {
+        const b0 = boards[0];
+        const drc = { sch: null, pcb: null };
+
+        if (b0.schematic && Array.isArray(b0.schematic.page) && b0.schematic.page.length > 0) {
+          drc.sch = await safeCall(async () => {
+            const pageUuid = b0.schematic.page[0].uuid;
+            const tabId = await eda.dmt_EditorControl.openDocument(pageUuid);
+            if (!tabId) throw new Error('openDocument failed for schematic page');
+            const docReady = await eda.dmt_EditorControl.waitForDocumentReady(tabId, 30000);
+            if (!docReady) throw new Error('waitForDocumentReady timed out for schematic page');
+            if (eda.sch_Document && typeof eda.sch_Document.waitForAllDocsConsistent === 'function') {
+              await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 }).catch(() => null);
+            }
+            const raw = await eda.sch_Drc.check(true, false, true);
+            const list = Array.isArray(raw) ? raw : [];
+            let fatal = 0, errors = 0, warnings = 0;
+            const ruleCounts = {};
+            for (const item of list) {
+              const t = item && item.type ? String(item.type) : 'error';
+              if (t === 'fatalError') fatal++;
+              else if (t === 'warn') warnings++;
+              else errors++;
+              const r = item && item.rule ? String(item.rule) : 'UNKNOWN';
+              ruleCounts[r] = (ruleCounts[r] || 0) + 1;
+            }
+            const topRules = Object.entries(ruleCounts)
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 6)
+              .map(([rule, count]) => ({ rule, count }));
+            return {
+              passed: (fatal + errors) === 0,
+              fatal,
+              errors,
+              warnings,
+              total: list.length,
+              topRules,
+            };
+          });
+        }
+
+        if (b0.pcb && b0.pcb.uuid) {
+          drc.pcb = await safeCall(async () => {
+            const tabId = await eda.dmt_EditorControl.openDocument(b0.pcb.uuid);
+            if (!tabId) throw new Error('openDocument failed for PCB');
+            const docReady = await eda.dmt_EditorControl.waitForDocumentReady(tabId, 45000);
+            if (!docReady) throw new Error('waitForDocumentReady timed out for PCB');
+            if (eda.pcb_Drc && typeof eda.pcb_Drc.checkDetailed === 'function') {
+              const det = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+              const groups = Array.isArray(det.groups)
+                ? det.groups.slice().sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 6)
+                : [];
+              return {
+                state: det.state || 'unknown',
+                passed: det.state === 'passed' || (det.totalCount === 0 && (det.failedItems || 0) === 0),
+                totalCount: Number(det.totalCount || 0),
+                failedItems: Number(det.failedItems || 0),
+                topGroups: groups,
+              };
+            }
+            const legacy = await eda.pcb_Drc.check(true, false, true);
+            const arr = Array.isArray(legacy) ? legacy : [];
+            return {
+              state: arr.length === 0 ? 'passed' : 'failed',
+              passed: arr.length === 0,
+              totalCount: arr.length,
+              failedItems: 0,
+              topGroups: [],
+            };
+          });
+        }
+
+        res.drc = drc;
+      }
     }
   }
   return res;

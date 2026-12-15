@@ -63,19 +63,35 @@ Then simply tell your AI agent:
 **Windows (PowerShell 5.1 or PowerShell 7):**
 
 ```powershell
+# 1-second environment check
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" -Doctor
+
+# Full batch conversion + CBB + optional DRC audit + resume
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
   -InputPath "C:\path\to\boards.zip" `
   -OutputDir "C:\path\to\out" `
-  -Cbb
+  -Cbb -RunDrc -Resume
+
+# Ultra-fast direct .epro2 -> CBB .epro2 patcher (no client launch needed)
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
+  -CbbOnly -InputPath "C:\path\to\existing_epro2_dir" -OutputDir "C:\path\to\out"
 ```
 
 **macOS / Linux:**
 
 ```bash
+# 1-second environment check
+bash ./scripts/convert.sh --doctor
+
+# Full batch conversion + CBB + optional DRC audit + resume
 bash ./scripts/convert.sh \
   --input "/path/to/boards.zip" \
   --output "/path/to/out" \
-  --cbb
+  --cbb --drc --resume
+
+# Ultra-fast direct .epro2 -> CBB .epro2 patcher (no client launch needed)
+bash ./scripts/convert.sh \
+  --cbb-only --input "/path/to/existing_epro2_dir" --output "/path/to/out"
 ```
 
 ### Output Structure
@@ -131,16 +147,24 @@ git clone https://github.com/LnYo-Cly/eda-to-easyeda-skill.git ~/.claude/skills/
 **Windows（PowerShell 5.1 / 7 通用）：**
 
 ```powershell
+# 1 秒环境体检
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" -Doctor
+
+# 全量批量转换 + CBB + 可选 DRC 体检 + 断点续传
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
-  -InputPath "D:\boards.zip" `
-  -OutputDir "D:\out" `
-  -Cbb
+  -InputPath "D:\boards.zip" -OutputDir "D:\out" -Cbb -RunDrc -Resume
+
+# 已有 .epro2 极速批量转 CBB（无需启动客户端）
+powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
+  -CbbOnly -InputPath "D:\epro2_dir" -OutputDir "D:\out"
 ```
 
 **macOS / Linux：**
 
 ```bash
-bash ./scripts/convert.sh --input /path/to/boards.zip --output /path/to/out --cbb
+bash ./scripts/convert.sh --doctor
+bash ./scripts/convert.sh --input /path/to/boards.zip --output /path/to/out --cbb --drc --resume
+bash ./scripts/convert.sh --cbb-only --input /path/to/epro2_dir --output /path/to/out
 ```
 
 ### 相关官方项目

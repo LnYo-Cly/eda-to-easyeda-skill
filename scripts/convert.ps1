@@ -15,13 +15,19 @@
 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$InputPath,
+    [string]$InputPath = '',
 
-    [Parameter(Mandatory = $true)]
-    [string]$OutputDir,
+    [string]$OutputDir = '',
 
     [switch]$Cbb,
+
+    [switch]$Doctor,
+
+    [switch]$CbbOnly,
+
+    [switch]$Resume,
+
+    [switch]$RunDrc,
 
     [ValidateSet('auto', 'lceda-pro', 'easyeda-pro')]
     [string]$Edition = 'auto',
@@ -930,14 +936,14 @@ function Write-ReportFiles {
     [void]$md.Add(('- **Summary**: Total **{0}** | Full Success **{1}** | Partial **{2}** | Cadence Binary Blocked **{3}** | Failed **{4}** | CBB Verified **{5}**' -f $s.total, $s.success_full, $s.partial, $s.blocked_cadence, $s.failed, $s.cbb_verified))
     [void]$md.Add('- **Elapsed**: ' + $Report.elapsed_sec + ' s')
     [void]$md.Add('')
-    [void]$md.Add('| # | Group | Project ID | Format | Status | Board (SCH/PCB) | CBB | Note |')
-    [void]$md.Add('| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :--- |')
+    [void]$md.Add('| # | Group | Project ID | Format | Status | Board (SCH/PCB) | CBB | DRC (SCH/PCB) | Note |')
+    [void]$md.Add('| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |')
 
     $idx = 0
     foreach ($r in $Report.results) {
         $idx++
         $bTxt = '-'
-        if ($r.reimport_board) {
+        if ($r.PSObject.Properties['reimport_board'] -and $r.reimport_board) {
             $schFlag = if ($r.reimport_board.hasSchematic) { 'Y' } else { 'N' }
             $pcbFlag = if ($r.reimport_board.hasPcb) { 'Y' } else { 'N' }
             $bTxt = "SCH:$schFlag / PCB:$pcbFlag"
@@ -945,7 +951,20 @@ function Write-ReportFiles {
             $bTxt = 'Bound'
         }
         $cbbTxt = if ($r.cbb_verified) { 'true' } else { '-' }
-        [void]$md.Add(('| {0} | `{1}` | `{2}` | {3} | {4} | {5} | {6} | {7} |' -f $idx, $r.category, $r.short_id, $r.eda_format, $r.status, $bTxt, $cbbTxt, $r.note))
+        $drcTxt = '-'
+        if ($r.PSObject.Properties['drc'] -and $r.drc) {
+            $dParts = @()
+            if ($r.drc.PSObject.Properties['sch'] -and $r.drc.sch -and $r.drc.sch.ok) {
+                $sv = $r.drc.sch.value
+                $dParts += ('S:{0}E/{1}W' -f ($sv.fatal + $sv.errors), $sv.warnings)
+            }
+            if ($r.drc.PSObject.Properties['pcb'] -and $r.drc.pcb -and $r.drc.pcb.ok) {
+                $pv = $r.drc.pcb.value
+                $dParts += ('P:{0}' -f $pv.totalCount)
+            }
+            if ($dParts.Count -gt 0) { $drcTxt = ($dParts -join ' ') }
+        }
+        [void]$md.Add(('| {0} | `{1}` | `{2}` | {3} | {4} | {5} | {6} | {7} | {8} |' -f $idx, $r.category, $r.short_id, $r.eda_format, $r.status, $bTxt, $cbbTxt, $drcTxt, $r.note))
     }
 
     $mdPath = Join-Path $OutRoot 'REPORT.md'
@@ -971,10 +990,24 @@ function Write-ReportFiles {
         $cbbBadge = ''
         if ($r.cbb_verified) { $cbbBadge = '<span class="pill pill-cbb">CBB verified</span>' }
         $boardBadge = ''
-        if ($r.reimport_board) {
+        if ($r.PSObject.Properties['reimport_board'] -and $r.reimport_board) {
             $bs = if ($r.reimport_board.hasSchematic) { 'SCH&#10003;' } else { 'SCH&#10007;' }
             $bp = if ($r.reimport_board.hasPcb) { 'PCB&#10003;' } else { 'PCB&#10007;' }
             $boardBadge = '<span class="pill">' + $bs + ' ' + $bp + '</span>'
+        }
+        $drcBadge = ''
+        if ($r.PSObject.Properties['drc'] -and $r.drc) {
+            if ($r.drc.PSObject.Properties['sch'] -and $r.drc.sch -and $r.drc.sch.ok) {
+                $sv = $r.drc.sch.value
+                $se = $sv.fatal + $sv.errors
+                $cls = if ($se -eq 0) { 'pill pill-cbb' } else { 'pill pill-warn' }
+                $drcBadge += ('<span class="{0}">SCH DRC: {1}E/{2}W</span>' -f $cls, $se, $sv.warnings)
+            }
+            if ($r.drc.PSObject.Properties['pcb'] -and $r.drc.pcb -and $r.drc.pcb.ok) {
+                $pv = $r.drc.pcb.value
+                $cls = if ($pv.totalCount -eq 0) { 'pill pill-cbb' } else { 'pill pill-warn' }
+                $drcBadge += ('<span class="{0}">PCB DRC: {1}</span>' -f $cls, $pv.totalCount)
+            }
         }
         $noteEsc = [System.Net.WebUtility]::HtmlEncode([string]$r.note)
         $idEsc = [System.Net.WebUtility]::HtmlEncode([string]$r.short_id)
@@ -983,7 +1016,7 @@ function Write-ReportFiles {
 
         [void]$cardsHtml.AppendLine('<div class="card" data-status="' + $r.status + '" data-q="' + ($r.short_id + ' ' + $r.category + ' ' + $r.eda_format).ToLowerInvariant() + '">')
         [void]$cardsHtml.AppendLine('  <div class="card-head"><div><span class="cat">' + $catEsc + '</span><h3>' + $idEsc + '</h3></div><span class="badge ' + $badgeClass + '">' + $r.status + '</span></div>')
-        [void]$cardsHtml.AppendLine('  <div class="meta"><span class="pill">' + $fmtEsc + '</span>' + $boardBadge + $cbbBadge + '</div>')
+        [void]$cardsHtml.AppendLine('  <div class="meta"><span class="pill">' + $fmtEsc + '</span>' + $boardBadge + $cbbBadge + $drcBadge + '</div>')
         if ($noteEsc) {
             [void]$cardsHtml.AppendLine('  <p class="note">' + $noteEsc + '</p>')
         }
@@ -1029,6 +1062,7 @@ function Write-ReportFiles {
   .meta { display:flex; flex-wrap:wrap; gap:6px; }
   .pill { font-size:11px; background:#0f172a; border:1px solid var(--border); padding:2px 8px; border-radius:6px; color:#cbd5e1; }
   .pill-cbb { border-color:#22c55e; color:#86efac; }
+  .pill-warn { border-color:#f59e0b; color:#fcd34d; }
   .note { margin:0; font-size:12px; color:var(--muted); line-height:1.45; }
   .thumbs { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
   .thumbs img { width:100%; height:130px; object-fit:contain; background:#0b1120; border:1px solid var(--border); border-radius:8px; cursor:zoom-in; }
@@ -1096,6 +1130,131 @@ function openModal(src) {
 # ==================== MAIN ====================
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
 
+# Mode 1: -Doctor (read-only 1-second environment diagnostics)
+if ($Doctor) {
+    $sevenZip = Find-SevenZip
+    $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+    $viewerOk = $false
+    if ($ViewerDir -and $nodeCmd -and (Test-Path -LiteralPath (Join-Path $ViewerDir 'scripts\export.mjs'))) {
+        $viewerOk = $true
+    }
+    $clientInfo = [PSCustomObject]@{ found = $false; distribution = $null; version = $null; executable = $null; connected = $false; mode = $null; error = $null }
+    try {
+        $c = Find-EasyEdaCli -RequestedEdition $Edition -OverrideExe $Executable
+        $clientInfo.found = $true
+        $clientInfo.distribution = $c.Distribution
+        $clientInfo.version = $c.Version
+        $clientInfo.executable = (To-ForwardSlash $c.Executable)
+        $dr = Invoke-ProcessUtf8 -FileName $c.Executable -ArgList @('doctor') -WaitMs 15000
+        if ($dr.Json -and $dr.Json.ok -and $dr.Json.value) {
+            $clientInfo.connected = [bool]$dr.Json.value.connected
+        }
+        $mr = Invoke-ProcessUtf8 -FileName $c.Executable -ArgList @('mode', 'query') -WaitMs 15000
+        if ($mr.Json -and $mr.Json.ok -and $mr.Json.value) {
+            $clientInfo.mode = [string]$mr.Json.value.mode
+        }
+    } catch {
+        $clientInfo.error = $_.Exception.Message
+    }
+    $diag = [PSCustomObject]@{
+        ok     = ($clientInfo.found -and $clientInfo.connected)
+        os     = 'windows'
+        shell  = ('PowerShell ' + $PSVersionTable.PSVersion.ToString())
+        client = $clientInfo
+        tools  = [PSCustomObject]@{
+            sevenZip     = if ($sevenZip) { (To-ForwardSlash $sevenZip) } else { $null }
+            node         = if ($nodeCmd) { (To-ForwardSlash $nodeCmd.Source) } else { $null }
+            viewerExport = $viewerOk
+        }
+    }
+    Write-Host ($diag | ConvertTo-Json -Depth 6)
+    if ($clientInfo.found) { exit 0 } else { exit 1 }
+}
+
+if (-not $InputPath -or -not $OutputDir) {
+    throw "Both -InputPath and -OutputDir are required (unless -Doctor is specified)."
+}
+
+$OutFull = [System.IO.Path]::GetFullPath($OutputDir)
+
+# Mode 2: -CbbOnly (ultra-fast direct .epro2 -> CBB .epro2 batch patcher, zero client launch needed)
+if ($CbbOnly) {
+    $inFull = [System.IO.Path]::GetFullPath($InputPath)
+    $epro2Files = @()
+    if (Test-Path -LiteralPath $inFull -PathType Leaf) {
+        $epro2Files = @(Get-Item -LiteralPath $inFull)
+    } elseif (Test-Path -LiteralPath $inFull -PathType Container) {
+        $epro2Files = @(Get-ChildItem -LiteralPath $inFull -Recurse -File -Filter '*.epro2' | Sort-Object FullName)
+    } else {
+        throw "InputPath not found: $InputPath"
+    }
+    if ($epro2Files.Count -eq 0) {
+        throw "No .epro2 files found under: $InputPath"
+    }
+    $cbbOutRoot = Join-Path (Join-Path $OutFull 'output') 'cbb'
+    [void](New-Item -ItemType Directory -Force -Path $cbbOutRoot)
+    $cbbResults = New-Object System.Collections.ArrayList
+    foreach ($ef in $epro2Files) {
+        $baseName = [System.IO.Path]::GetFileNameWithoutExtension($ef.Name)
+        $cleanBase = [System.Text.RegularExpressions.Regex]::Replace($baseName, '_CBB$', '', 'IgnoreCase')
+        if ($Only -and $baseName -ne $Only -and $cleanBase -ne $Only) { continue }
+        $catName = 'default'
+        if (Test-Path -LiteralPath $inFull -PathType Container) {
+            $relParent = $ef.DirectoryName.Substring($inFull.Length).TrimStart('\')
+            if ($relParent) { $catName = ($relParent -split '\\')[0] }
+        }
+        $dstPath = Join-Path (Join-Path $cbbOutRoot $catName) ($cleanBase + '_CBB.epro2')
+        $rec = [PSCustomObject]@{
+            id             = $cleanBase
+            short_id       = $cleanBase
+            category       = $catName
+            eda_format     = 'EasyEDA Pro (.epro2)'
+            status         = 'FAILED'
+            cbb_verified   = $false
+            reimport_board = $null
+            drc            = $null
+            note           = ''
+            previews       = @()
+            outputs        = @{}
+        }
+        try {
+            $pm = Process-Epro2Archive -SourceEpro2 $ef.FullName -NormalOutPath $null -CbbOutPath $dstPath
+            $rec.status = 'SUCCESS'
+            $rec.cbb_verified = [bool]$pm.PatchedCbb
+            $rec.note = ('patched cbb_project=true; boardBound={0}' -f $pm.BoundCount)
+            $rec.outputs = @{ cbb_epro2 = (To-ForwardSlash $dstPath) }
+            Write-Host ("[CBB] {0}/{1} -> {2}" -f $catName, $cleanBase, $dstPath)
+        } catch {
+            $rec.note = $_.Exception.Message
+            Write-Host ("[CBB] FAILED {0}: {1}" -f $ef.Name, $rec.note)
+        }
+        [void]$cbbResults.Add($rec)
+    }
+    $sw.Stop()
+    $sumCbb = [PSCustomObject]@{
+        total           = $cbbResults.Count
+        success_full    = @($cbbResults | Where-Object { $_.status -eq 'SUCCESS' }).Count
+        partial         = 0
+        blocked_cadence = 0
+        failed          = @($cbbResults | Where-Object { $_.status -eq 'FAILED' }).Count
+        cbb_verified    = @($cbbResults | Where-Object { $_.cbb_verified -eq $true }).Count
+    }
+    $repCbb = [PSCustomObject]@{
+        generated_at        = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        client_distribution = 'cbb-only-patcher'
+        client_version      = 'offline'
+        client_executable   = 'none'
+        shell_version       = $PSVersionTable.PSVersion.ToString()
+        elapsed_sec         = [Math]::Round($sw.Elapsed.TotalSeconds, 2)
+        summary             = $sumCbb
+        results             = $cbbResults
+    }
+    Write-ReportFiles -Report $repCbb -OutRoot $OutFull
+    Write-Host "`n=== SUMMARY (-CbbOnly) ==="
+    Write-Host ($sumCbb | ConvertTo-Json)
+    exit 0
+}
+
 $client = Find-EasyEdaCli -RequestedEdition $Edition -OverrideExe $Executable
 Write-Host ("[INFO] Detected {0} {1} at {2} (PS {3})" -f $client.Distribution, $client.Version, $client.Executable, $PSVersionTable.PSVersion.ToString())
 
@@ -1104,11 +1263,28 @@ if (-not $docRes.Json -or (-not $docRes.Json.ok) -or (-not $docRes.Json.value.co
     Write-Warning "Desktop client bridge is not connected yet (doctor: $($docRes.StdOut)). Ensure EasyEDA Pro / JLCEDA Pro is open."
 }
 
-$OutFull = [System.IO.Path]::GetFullPath($OutputDir)
 $SourcesRoot = Join-Path $OutFull 'sources'
 $OutputSub = Join-Path $OutFull 'output'
 foreach ($sub in @('eprj3', 'epro2', 'cbb', 'preview')) {
     [void](New-Item -ItemType Directory -Force -Path (Join-Path $OutputSub $sub))
+}
+
+# Load previous report if -Resume is enabled
+$prevByKey = @{}
+$prevJsonPath = Join-Path $OutFull 'conversion_report.json'
+if ($Resume -and (Test-Path -LiteralPath $prevJsonPath)) {
+    try {
+        $prevRep = (Read-Utf8Text -Path $prevJsonPath) | ConvertFrom-Json
+        if ($prevRep -and $prevRep.results) {
+            foreach ($pr in @($prevRep.results)) {
+                $k = ([string]$pr.category + '/' + [string]$pr.short_id)
+                $prevByKey[$k] = $pr
+            }
+            Write-Host ("[INFO] -Resume loaded {0} existing record(s) from conversion_report.json" -f $prevByKey.Count)
+        }
+    } catch {
+        Write-Warning "Could not read existing conversion_report.json for -Resume: $($_.Exception.Message)"
+    }
 }
 
 $sevenZip = Find-SevenZip
@@ -1172,6 +1348,21 @@ try {
     $idx = 0
     foreach ($proj in $discovered) {
         $idx++
+        $resumeKey = ($proj.Category + '/' + $proj.ShortId)
+        $outEpro2Check = Join-Path (Join-Path (Join-Path $OutputSub 'epro2') $proj.Category) ($proj.ShortId + '.epro2')
+        $outCbbCheck = Join-Path (Join-Path (Join-Path $OutputSub 'cbb') $proj.Category) ($proj.ShortId + '_CBB.epro2')
+
+        if ($Resume -and $prevByKey.ContainsKey($resumeKey)) {
+            $prevRec = $prevByKey[$resumeKey]
+            $filesOk = (Test-Path -LiteralPath $outEpro2Check) -and ((-not $Cbb) -or (Test-Path -LiteralPath $outCbbCheck))
+            $drcOk = (-not $RunDrc) -or ($prevRec.PSObject.Properties['drc'] -and $prevRec.drc)
+            if ($prevRec.status -eq 'SUCCESS' -and $filesOk -and $drcOk) {
+                Write-Host ("`n[{0}/{1}] {2} -> RESUME SKIP (already SUCCESS)" -f $idx, $discovered.Count, $resumeKey)
+                [void]$results.Add($prevRec)
+                continue
+            }
+        }
+
         Write-Host ("`n[{0}/{1}] {2}/{3} ({4})" -f $idx, $discovered.Count, $proj.Category, $proj.ShortId, $proj.EdaFormat)
 
         $rec = [PSCustomObject]@{
@@ -1182,6 +1373,7 @@ try {
             status         = 'FAILED'
             cbb_verified   = $false
             reimport_board = $null
+            drc            = $null
             note           = ''
             previews       = @()
             outputs        = @{}
@@ -1319,24 +1511,30 @@ try {
             $verifyLeaf = Split-Path -Leaf $verifySource
             $verifyStage = Join-Path $pStage $verifyLeaf
             [System.IO.File]::Copy($verifySource, $verifyStage, $true)
+            $needReimp = (-not $SkipReimportVerify) -or $RunDrc
             $verArgs = @{
                 action      = 'verify_cbb'
                 cbbPath     = (To-ForwardSlash $verifyStage)
                 cbbName     = $verifyLeaf
                 proFileType = $proFileType
-                reimpFolder = if ($SkipReimportVerify) { $null } else { (To-ForwardSlash $pReimpParent) }
+                reimpFolder = if ($needReimp) { (To-ForwardSlash $pReimpParent) } else { $null }
+                runDrc      = [bool]$RunDrc
             }
+            $verTimeout = if ($RunDrc) { 240000 } else { 120000 }
             $rVer = Invoke-ProcessUtf8 -FileName $client.Executable -ArgList @(
-                'invoke', '--session', $sid, '--timeout', '120000',
+                'invoke', '--session', $sid, '--timeout', [string]$verTimeout,
                 '--args', ($verArgs | ConvertTo-Json -Compress), '--code-file', $ConvertJsPath
-            ) -WaitMs 150000
+            ) -WaitMs ($verTimeout + 30000)
             if ($rVer.ExitCode -eq 0 -and $rVer.Json -and $rVer.Json.ok) {
                 $val = $rVer.Json.value
                 if ($val.extractProjectInfo -and $val.extractProjectInfo.cbbProject -eq $true) {
                     $rec.cbb_verified = $true
                 }
-                if ($val.boards -and @($val.boards).Count -gt 0) {
+                if ($val.PSObject.Properties['boards'] -and $val.boards -and @($val.boards).Count -gt 0) {
                     $rec.reimport_board = $val.boards[0]
+                }
+                if ($val.PSObject.Properties['drc'] -and $val.drc) {
+                    $rec.drc = $val.drc
                 }
             }
 
@@ -1387,7 +1585,18 @@ try {
                 epro2     = (To-ForwardSlash $outEpro2)
                 cbb_epro2 = if ($Cbb) { (To-ForwardSlash $outCbb) } else { $null }
             }
-            Write-Host ("  -> {0} | cbbVerified={1} | previews={2}" -f $rec.status, $rec.cbb_verified, @($rec.previews).Count)
+            $drcLog = ''
+            if ($rec.drc) {
+                $dp = @()
+                if ($rec.drc.PSObject.Properties['sch'] -and $rec.drc.sch -and $rec.drc.sch.ok) {
+                    $dp += ('SCH={0}E/{1}W' -f ($rec.drc.sch.value.fatal + $rec.drc.sch.value.errors), $rec.drc.sch.value.warnings)
+                }
+                if ($rec.drc.PSObject.Properties['pcb'] -and $rec.drc.pcb -and $rec.drc.pcb.ok) {
+                    $dp += ('PCB={0}' -f $rec.drc.pcb.value.totalCount)
+                }
+                if ($dp.Count -gt 0) { $drcLog = ' | drc=(' + ($dp -join ', ') + ')' }
+            }
+            Write-Host ("  -> {0} | cbbVerified={1} | previews={2}{3}" -f $rec.status, $rec.cbb_verified, @($rec.previews).Count, $drcLog)
         } catch {
             $rec.status = 'FAILED'
             $rec.note = $_.Exception.Message

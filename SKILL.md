@@ -45,13 +45,25 @@ Convert single or batched external EDA projects into **EasyEDA Pro / JLCEDA Pro 
 
 ## Workflow (Always Follow This Order)
 
-### Step 1: Confirm Inputs & Desired Outputs
+### Step 1: Pre-Flight Environment Check (1-Second Doctor)
 
-Before running, confirm with the user (only ask what is not already clear from their prompt):
-1. **Input path**: a single project folder, a batch parent folder, a `.zip`, or a `.7z`.
+Run `--doctor` / `-Doctor` first when starting a new session to verify client edition, version, bridge connection, and run mode:
+
+```powershell
+# Windows (PowerShell 5.1 & 7)
+powershell -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>\scripts\convert.ps1" -Doctor
+```
+
+```bash
+# macOS / Linux
+bash "<skill-dir>/scripts/convert.sh" --doctor
+```
+
+Confirm with the user (only ask what is not already clear from their prompt):
+1. **Input path**: a single project folder, a batch parent folder, a `.zip`, `.7z`, or existing `.epro2` file(s) (for `-CbbOnly` / `--cbb-only`).
 2. **Output directory**: a short ASCII path (avoid long paths on Windows).
-3. **CBB mode**: whether to also output CBB `.epro2` files (`cbb_project: true` + paired Schematic↔PCB Board binding) — default is **enabled**.
-4. **Client edition** (only if both `lceda-pro` and `easyeda-pro` are installed on the machine): ask which edition to drive.
+3. **Options**: `-Cbb` / `--cbb` (default on), `-RunDrc` / `--drc` (optional SCH+PCB DRC audit), `-Resume` / `--resume` (skip already-`SUCCESS` items from previous runs).
+4. **Client edition** (only if both `lceda-pro` and `easyeda-pro` are installed): ask which edition to drive.
 
 ### Step 2: Run the Single-Command Conversion Pipeline
 
@@ -67,10 +79,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -File "<skill-dir>\scripts\convert
 ```
 
 Optional Windows flags:
+- `-Doctor` — 1-second read-only environment diagnostics (JSON output)
+- `-CbbOnly` — directly patch existing `.epro2` file(s) into CBB `.epro2` (`cbb_project: true` + Board binding, zero client launch)
+- `-Resume` — skip already-`SUCCESS` projects recorded in `<output_dir>\conversion_report.json`
+- `-RunDrc` — run Schematic & PCB DRC audit and include error/warning counts in reports & dashboard
 - `-Edition lceda-pro|easyeda-pro` — select edition when both are installed
 - `-Executable "<path>"` — override auto-detected client binary
 - `-ViewerDir "<path-to-easyeda-viewer>"` — enable headless PNG preview rendering (requires built `easyeda-viewer` + Node.js)
-- `-SkipReimportVerify` — skip temp re-import Board check (keeps fast `extractProjectInfo` check)
+- `-SkipReimportVerify` — skip temp re-import Board check (ignored when `-RunDrc` is set)
 - `-Only "<project_id>"` — convert only one matching project
 
 **macOS / Linux:**
@@ -83,6 +99,10 @@ bash "<skill-dir>/scripts/convert.sh" \
 ```
 
 Optional macOS / Linux flags:
+- `--doctor`
+- `--cbb-only`
+- `--resume`
+- `--drc`
 - `--edition lceda-pro|easyeda-pro`
 - `--executable "<path>"`
 - `--viewer-dir "<path-to-easyeda-viewer>"`
