@@ -6,7 +6,7 @@
 [![Platform: Windows | macOS | Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#环境要求)
 [![Dependencies: Zero Python / Zero Node](https://img.shields.io/badge/Runtime-Zero%20Python%20%7C%20Zero%20Node-brightgreen.svg)](#环境要求)
 
-面向 AI Agent 与硬件工程师的 **外部 EDA → 嘉立创EDA专业版（EasyEDA Pro）/ CBB 复用模块** 零依赖批量转化 Skill。支持自动识别并转换 **Altium Designer、Protel、KiCad、EAGLE、PADS、LTspice、OrCAD/Allegro ASCII** 等格式，自动修复原理图与 PCB 的 Board 绑定、生成 `cbb_project: true` 复用模块、可选运行原理图/PCB DRC 体检，并一键输出 `REPORT.md`、JSON 日志与离线可视化 `dashboard.html` 看板。
+面向 AI Agent 与硬件工程师的 **外部 EDA → 嘉立创EDA专业版（EasyEDA Pro）/ CBB 复用模块** 零依赖批量转化 Skill。支持自动识别并转换 **Altium Designer、Protel、KiCad、EAGLE、PADS、LTspice、OrCAD/Allegro ASCII** 等格式，内置自动修复原理图与 PCB 的 Board 绑定、自动关联原理图↔PCB 封装、自动同步未修改的 AD 默认过孔规则、生成 `cbb_project: true` 复用模块、可选运行原理图/PCB DRC 体检，并一键输出 `REPORT.md`、JSON 日志与离线可视化 `dashboard.html` 看板。
 
 ---
 
@@ -74,9 +74,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
   -OutputDir "D:\out" `
   -Cbb -RunDrc -Resume
 
-# 3. 已有 .epro2 极速批量转 CBB（无需启动客户端）
+# 3. 已有 .epro2 极速批量转 CBB（无需启动客户端；同样自动修复默认过孔规则与原理图封装关联）
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
   -CbbOnly -InputPath "D:\epro2_dir" -OutputDir "D:\out"
+
+# 如需关闭某项自动修复，可追加：-NoSyncViaRules -NoLinkFootprints
 ```
 
 **macOS / Linux（兼容 macOS 自带 Bash 3.2+）：**
@@ -91,9 +93,11 @@ bash ./scripts/convert.sh \
   --output "/path/to/out" \
   --cbb --drc --resume
 
-# 3. 已有 .epro2 极速批量转 CBB（无需启动客户端）
+# 3. 已有 .epro2 极速批量转 CBB（无需启动客户端；同样自动修复默认过孔规则与原理图封装关联）
 bash ./scripts/convert.sh \
   --cbb-only --input "/path/to/epro2_dir" --output "/path/to/out"
+
+# 如需关闭某项自动修复，可追加：--no-sync-via-rules --no-link-footprints
 ```
 
 ---
@@ -120,9 +124,11 @@ bash ./scripts/convert.sh \
 
 1. **客户端读文件白名单与纯文件名限制**：自动暂存到客户端 `projects/` 临时子目录并剔除路径斜杠，结束后自动清理，0 残留。
 2. **修复 PCB 未绑定到同一 Board**：顺序导入 `.SchDoc` 与 `.PcbDoc` 后 PCB 默认脱离 Board，脚本自动同步修复 `.eprj3`、`.epcb2` 与 `.epro2`（`.epru`）中的 Board 绑定，并通过回导接口验真。
-3. **自动 CBB 化并验真**：自动修改 `.epro2` 内 `project2.json` 的 `cbb_project: true`，并调用客户端 `extractProjectInfo` 校验 `cbbProject === true`。
-4. **Windows 260 字符 `MAX_PATH` 防护**：超长工程名自动生成带哈希后缀的短名，中转路径极短，彻底避开长路径复制失败。
-5. **无头会话卫生**：全程复用单个 `--headless` 会话并在 `finally`/`trap` 中销毁，绝不干扰用户已打开的客户端窗口。
+3. **自动关联原理图 ↔ PCB 封装（消除 `MISSFOOTPRINT` 报错）**：顺序导入后原理图器件的封装字段往往为空，脚本通过 `Unique ID` 与位号（`Designator`）无歧义匹配 PCB 实际封装并自动回填（同一原理图符号对应多个不同 PCB 封装时自动克隆器件定义），且绝不覆盖已有封装（可用 `-NoLinkFootprints` / `--no-link-footprints` 关闭）。
+4. **精准同步未修改的 AD 出厂默认过孔规则（消除海量误报）**：许多原厂 Altium 工程保留了出厂默认的 `50/28 mil` 锁死过孔规则，但板子上实际使用的是更小过孔（如 `14–30 mil`），导致导入后瞬间报出上千条过孔违规。脚本**仅在确认默认规则严格等于 AD 出厂锁死的 `50/28 mil` 时**，才按板子实际过孔范围扩展规则并将推荐值设为板子最常用过孔尺寸；**绝不修改任何物理过孔，也绝不放宽电气间距（Clearance）、网络表（Netlist）等安全规则**（可用 `-NoSyncViaRules` / `--no-sync-via-rules` 关闭）。
+5. **自动 CBB 化并验真**：自动修改 `.epro2` 内 `project2.json` 的 `cbb_project: true`，并调用客户端 `extractProjectInfo` 校验 `cbbProject === true`。
+6. **Windows 260 字符 `MAX_PATH` 防护**：超长工程名自动生成带哈希后缀的短名，中转路径极短，彻底避开长路径复制失败。
+7. **无头会话卫生**：全程复用单个 `--headless` 会话并在 `finally`/`trap` 中销毁，绝不干扰用户已打开的客户端窗口。
 
 ---
 

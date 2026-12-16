@@ -24,6 +24,8 @@ DOCTOR_MODE="false"
 CBB_ONLY="false"
 RESUME_MODE="false"
 RUN_DRC="false"
+SYNC_VIA_RULES="true"
+LINK_FOOTPRINTS="true"
 EDITION="auto"
 OVERRIDE_EXE=""
 VIEWER_DIR=""
@@ -46,6 +48,8 @@ Options:
   --cbb-only                Directly patch existing .epro2 file(s) into CBB .epro2 (no client launch)
   --resume                  Skip already-SUCCESS projects in existing conversion_report.json
   --drc                     Run Schematic & PCB DRC audit on verified projects
+  --no-sync-via-rules       Disable automatic sync of untouched AD default 50/28 mil RoutingVias rule
+  --no-link-footprints      Disable automatic SCH-to-PCB footprint linking for empty SCH devices
   --edition <name>          auto | lceda-pro | easyeda-pro (default: auto)
   --executable <path>       Override auto-detected EasyEDA Pro / JLCEDA Pro binary
   --viewer-dir <dir>        Optional local easyeda-viewer directory for headless PNG previews
@@ -65,6 +69,8 @@ while [ $# -gt 0 ]; do
     --cbb-only) CBB_ONLY="true"; shift ;;
     --resume) RESUME_MODE="true"; shift ;;
     --drc) RUN_DRC="true"; shift ;;
+    --no-sync-via-rules) SYNC_VIA_RULES="false"; shift ;;
+    --no-link-footprints) LINK_FOOTPRINTS="false"; shift ;;
     --edition) EDITION="${2:-auto}"; shift 2 ;;
     --executable) OVERRIDE_EXE="${2:-}"; shift 2 ;;
     --viewer-dir) VIEWER_DIR="${2:-}"; shift 2 ;;
@@ -326,64 +332,700 @@ patch_eprj3_board() {
   [ -z "$eprj3_file" ] && return 0
 
   if [ "$JSON_TOOL" = "python3" ]; then
-    python3 -c '
+    python3 - "$eprj3_dir" "$eprj3_file" "$SYNC_VIA_RULES" <<'PYEPRJ'
 import json, os, sys
-eprj3_dir, eprj3_file = sys.argv[1], sys.argv[2]
+from collections import Counter
+
+eprj3_dir, eprj3_file, sync_via_str = sys.argv[1:4]
+sync_via = (sync_via_str == "true")
 d = json.load(open(eprj3_file, encoding="utf-8"))
 boards = d.get("profile", {}).get("boards", {})
 pcbs = d.get("profile", {}).get("pcbs", {})
-if not boards or not pcbs:
-    sys.exit(0)
-bu = next(iter(boards.keys()))
-changed = False
-for p in pcbs.values():
-    if not p.get("board"):
-        p["board"] = bu
-        changed = True
-if changed:
-    json.dump(d, open(eprj3_file, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+bu = next(iter(boards.keys())) if boards else ""
+if bu and pcbs:
+    changed = False
+    for p in pcbs.values():
+        if not p.get("board"):
+            p["board"] = bu
+            changed = True
+    if changed:
+        json.dump(d, open(eprj3_file, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+
 pcb_dir = os.path.join(eprj3_dir, "pcb")
 if os.path.isdir(pcb_dir):
     for fn in os.listdir(pcb_dir):
-        if fn.lower().endswith(".epcb2"):
-            fp = os.path.join(pcb_dir, fn)
-            lines = open(fp, encoding="utf-8", errors="replace").read().splitlines()
-            c2 = False
-            for i, l in enumerate(lines):
-                if "\"type\":\"META\"" in l[:60] and "\"board\":\"\"" in l:
-                    lines[i] = l.replace("\"board\":\"\"", f"\"board\":\"{bu}\"")
-                    c2 = True
-            if c2:
-                open(fp, "w", encoding="utf-8").write("\n".join(lines))
-' "$eprj3_dir" "$eprj3_file"
+        if not fn.lower().endswith(".epcb2"):
+            continue
+        fp = os.path.join(pcb_dir, fn)
+        lines = open(fp, encoding="utf-8", errors="replace").read().splitlines()
+        c2 = False
+        vias = []
+        via_rule_idx = -1
+        for i, l in enumerate(lines):
+            if bu and '"type":"META"' in l[:60] and '"board":""' in l:
+                lines[i] = l.replace('"board":""', f'"board":"{bu}"')
+                c2 = True
+            elif sync_via and '||' in l:
+                hp = l[:90]
+                if '"type":"VIA"' in hp:
+                    try:
+                        b = json.loads(l.split('||', 1)[1].rstrip('|'))
+                        od = float(b.get('viaDiameter', 0) or 0)
+                        hd = float(b.get('holeDiameter', 0) or 0)
+                        if od > 0 and hd > 0:
+                            vias.append((round(od, 4), round(hd, 4)))
+                    except Exception:
+                        pass
+                elif via_rule_idx < 0 and '"type":"RULE"' in hp and 'RADIUS' in l and '"DEFAULT"' in l:
+                    via_rule_idx = i
+        if sync_via and via_rule_idx >= 0 and vias:
+            rl = lines[via_rule_idx]
+            rh, rb = rl.split('||', 1)
+            tail = '|' if rb.endswith('|') else ''
+            try:
+                robj = json.loads(rb.rstrip('|'))
+                rc = robj.get('ruleContext') or {}
+                if (robj.get('ruleState') == 'DEFAULT' and
+                    abs(float(rc.get('minRadius', 0)) - 25.0) < 0.05 and
+                    abs(float(rc.get('defRadius', 0)) - 25.0) < 0.05 and
+                    abs(float(rc.get('maxRadius', 0)) - 25.0) < 0.05 and
+                    abs(float(rc.get('minInner', 0)) - 14.0) < 0.05 and
+                    abs(float(rc.get('defInner', 0)) - 14.0) < 0.05 and
+                    abs(float(rc.get('maxInner', 0)) - 14.0) < 0.05):
+                    min_r = round(min(min(v[0] for v in vias) / 2.0, 25.0), 4)
+                    max_r = round(max(max(v[0] for v in vias) / 2.0, 25.0), 4)
+                    min_i = round(min(min(v[1] for v in vias) / 2.0, 14.0), 4)
+                    max_i = round(max(max(v[1] for v in vias) / 2.0, 14.0), 4)
+                    if not (abs(min_r - 25.0) < 0.05 and abs(max_r - 25.0) < 0.05 and abs(min_i - 14.0) < 0.05 and abs(max_i - 14.0) < 0.05):
+                        mode_od, mode_hd = Counter(vias).most_common(1)[0][0]
+                        rc['minRadius'] = min_r
+                        rc['defRadius'] = round(mode_od / 2.0, 4)
+                        rc['maxRadius'] = max_r
+                        rc['minInner'] = min_i
+                        rc['defInner'] = round(mode_hd / 2.0, 4)
+                        rc['maxInner'] = max_i
+                        lines[via_rule_idx] = rh + '||' + json.dumps(robj, ensure_ascii=False, separators=(',', ':')) + tail
+                        c2 = True
+            except Exception:
+                pass
+        if c2:
+            open(fp, "w", encoding="utf-8").write("\n".join(lines))
+PYEPRJ
+  elif [ "$JSON_TOOL" = "node" ]; then
+    node - "$eprj3_dir" "$eprj3_file" "$SYNC_VIA_RULES" <<'NODEEPRJ'
+const fs = require('fs');
+const path = require('path');
+const [eprj3Dir, eprj3File, syncViaStr] = process.argv.slice(2);
+const syncVia = syncViaStr === 'true';
+const d = JSON.parse(fs.readFileSync(eprj3File, 'utf8'));
+const boards = (d.profile && d.profile.boards) || {};
+const pcbs = (d.profile && d.profile.pcbs) || {};
+const bu = Object.keys(boards)[0] || '';
+if (bu && Object.keys(pcbs).length > 0) {
+  let changed = false;
+  for (const p of Object.values(pcbs)) {
+    if (!p.board) { p.board = bu; changed = true; }
+  }
+  if (changed) fs.writeFileSync(eprj3File, JSON.stringify(d, null, 2));
+}
+const pcbDir = path.join(eprj3Dir, 'pcb');
+if (fs.existsSync(pcbDir)) {
+  for (const fn of fs.readdirSync(pcbDir)) {
+    if (!fn.toLowerCase().endsWith('.epcb2')) continue;
+    const fp = path.join(pcbDir, fn);
+    const lines = fs.readFileSync(fp, 'utf8').split(/\r?\n/);
+    let c2 = false;
+    const vias = [];
+    let viaRuleIdx = -1;
+    for (let i = 0; i < lines.length; i++) {
+      const l = lines[i];
+      if (bu && l.slice(0, 60).includes('"type":"META"') && l.includes('"board":""')) {
+        lines[i] = l.replace('"board":""', `"board":"${bu}"`);
+        c2 = true;
+      } else if (syncVia && l.includes('||')) {
+        const hp = l.slice(0, 90);
+        if (hp.includes('"type":"VIA"')) {
+          try {
+            const b = JSON.parse(l.slice(l.indexOf('||') + 2).replace(/\|$/, ''));
+            const od = Number(b.viaDiameter || 0), hd = Number(b.holeDiameter || 0);
+            if (od > 0 && hd > 0) vias.push([Number(od.toFixed(4)), Number(hd.toFixed(4))]);
+          } catch {}
+        } else if (viaRuleIdx < 0 && hp.includes('"type":"RULE"') && l.includes('RADIUS') && l.includes('"DEFAULT"')) {
+          viaRuleIdx = i;
+        }
+      }
+    }
+    if (syncVia && viaRuleIdx >= 0 && vias.length > 0) {
+      const rl = lines[viaRuleIdx];
+      const sep = rl.indexOf('||');
+      const rh = rl.slice(0, sep), rb = rl.slice(sep + 2);
+      const tail = rb.endsWith('|') ? '|' : '';
+      try {
+        const robj = JSON.parse(rb.replace(/\|$/, ''));
+        const rc = robj.ruleContext || {};
+        if (robj.ruleState === 'DEFAULT' &&
+            Math.abs(Number(rc.minRadius || 0) - 25) < 0.05 &&
+            Math.abs(Number(rc.defRadius || 0) - 25) < 0.05 &&
+            Math.abs(Number(rc.maxRadius || 0) - 25) < 0.05 &&
+            Math.abs(Number(rc.minInner || 0) - 14) < 0.05 &&
+            Math.abs(Number(rc.defInner || 0) - 14) < 0.05 &&
+            Math.abs(Number(rc.maxInner || 0) - 14) < 0.05) {
+          const minR = Number(Math.min(Math.min(...vias.map(v => v[0])) / 2, 25).toFixed(4));
+          const maxR = Number(Math.max(Math.max(...vias.map(v => v[0])) / 2, 25).toFixed(4));
+          const minI = Number(Math.min(Math.min(...vias.map(v => v[1])) / 2, 14).toFixed(4));
+          const maxI = Number(Math.max(Math.max(...vias.map(v => v[1])) / 2, 14).toFixed(4));
+          if (!(Math.abs(minR - 25) < 0.05 && Math.abs(maxR - 25) < 0.05 && Math.abs(minI - 14) < 0.05 && Math.abs(maxI - 14) < 0.05)) {
+            const cnt = new Map();
+            let bestK = '', bestC = -1;
+            for (const v of vias) {
+              const k = `${v[0]}|${v[1]}`;
+              const c = (cnt.get(k) || 0) + 1;
+              cnt.set(k, c);
+              if (c > bestC) { bestC = c; bestK = k; }
+            }
+            const [modeOd, modeHd] = bestK.split('|').map(Number);
+            rc.minRadius = minR; rc.defRadius = Number((modeOd / 2).toFixed(4)); rc.maxRadius = maxR;
+            rc.minInner = minI; rc.defInner = Number((modeHd / 2).toFixed(4)); rc.maxInner = maxI;
+            lines[viaRuleIdx] = rh + '||' + JSON.stringify(robj) + tail;
+            c2 = true;
+          }
+        }
+      } catch {}
+    }
+    if (c2) fs.writeFileSync(fp, lines.join('\n'));
+  }
+}
+NODEEPRJ
+  fi
+}
+
+reset_eprj3_cbb_flag() {
+  local eprj3_dir="$1"
+  local eprj3_file
+  eprj3_file="$(find "$eprj3_dir" -maxdepth 1 -type f -iname '*.eprj3' | head -n 1)"
+  [ -z "$eprj3_file" ] && return 0
+  if [ "$JSON_TOOL" = "python3" ]; then
+    python3 -c '
+import json, sys
+p = sys.argv[1]
+d = json.load(open(p, encoding="utf-8"))
+if d.get("cbb_project") in (1, True):
+    d["cbb_project"] = 0
+    json.dump(d, open(p, "w", encoding="utf-8"), ensure_ascii=False, indent=2)
+' "$eprj3_file" 2>/dev/null || true
+  elif [ "$JSON_TOOL" = "node" ]; then
+    node -e '
+const fs = require("fs");
+const p = process.argv[1];
+const d = JSON.parse(fs.readFileSync(p, "utf8"));
+if (d.cbb_project === 1 || d.cbb_project === true) {
+  d.cbb_project = 0;
+  fs.writeFileSync(p, JSON.stringify(d, null, 2));
+}
+' "$eprj3_file" 2>/dev/null || true
   fi
 }
 
 patch_epro2_and_cbb() {
-  # Usage: patch_epro2_and_cbb <src_epro2> <norm_out_or_empty> <cbb_out_or_empty>
+  # Usage: patch_epro2_and_cbb <src_epro2> <norm_out_or_empty> <cbb_out_or_empty> [repairs_json_out]
   local src_epro2="$1"
   local norm_out="$2"
   local cbb_out="$3"
+  local rep_out="${4:-}"
   local tmp_work
   tmp_work="$(mktemp -d)"
   unzip -qo "$src_epro2" -d "$tmp_work"
 
+  local default_rep='{"board_bound":0,"via_rule_synced":false,"via_rule_summary":"","footprints_linked":0,"footprints_total":0,"devices_cloned":0}'
+  [ -n "$rep_out" ] && printf '%s' "$default_rep" > "$rep_out"
+
   local epru_file
   epru_file="$(find "$tmp_work" -maxdepth 2 -type f -iname '*.epru' | head -n 1)"
   if [ -n "$epru_file" ]; then
-    local board_uuid=""
-    board_uuid="$(grep -m1 '"docType":"BOARD"' "$epru_file" | sed -E 's/.*"uuid":"([^"]+)".*/\1/' || true)"
-    if [ -n "$board_uuid" ]; then
-      awk -v bu="$board_uuid" '
-        BEGIN { in_pcb = 0 }
-        /"docType":"PCB"/ { in_pcb = 1 }
-        /"docType":/ && !/"docType":"PCB"/ { in_pcb = 0 }
-        in_pcb && substr($0, 1, 60) ~ /"type":"META"/ {
-          sub(/"board":""/, "\"board\":\"" bu "\"")
+    if [ "$JSON_TOOL" = "python3" ]; then
+      python3 - "$epru_file" "$SYNC_VIA_RULES" "$LINK_FOOTPRINTS" "${rep_out:-}" <<'PYEPRU'
+import hashlib, json, sys
+from collections import Counter
+
+epru_path, sync_via_s, link_fp_s, rep_out = sys.argv[1:5]
+sync_via = (sync_via_s == 'true')
+link_fp = (link_fp_s == 'true')
+
+lines = open(epru_path, encoding='utf-8', errors='replace').read().splitlines()
+changed = False
+board_uuid = None
+bound_count = 0
+
+cur_doc = None
+pcb_dev_fp = {}
+pcb_comps = {}
+sch_devs_empty = {}
+sch_comps = {}
+pcb_meta_bind = []
+vias = []
+via_rule_idx = -1
+
+for i, line in enumerate(lines):
+    if '||' not in line or len(line) < 15:
+        continue
+    hp = line[:90]
+    if '"type":"DOCHEAD"' in hp:
+        try:
+            b = json.loads(line.split('||', 1)[1].rstrip('|'))
+            dt = b.get('docType') or ''
+            du = b.get('uuid') or ''
+            cur_doc = (dt, du, i)
+            if dt == 'BOARD' and not board_uuid and du:
+                board_uuid = du
+        except Exception:
+            cur_doc = None
+        continue
+    if not cur_doc:
+        continue
+    dt, du, dhi = cur_doc
+    if dt == 'PCB' and '"type":"META"' in hp and '"board":""' in line:
+        pcb_meta_bind.append(i)
+        continue
+    if dt == 'PCB' and sync_via:
+        if '"type":"VIA"' in hp:
+            try:
+                b = json.loads(line.split('||', 1)[1].rstrip('|'))
+                od = float(b.get('viaDiameter', 0) or 0)
+                hd = float(b.get('holeDiameter', 0) or 0)
+                if od > 0 and hd > 0:
+                    vias.append((round(od, 4), round(hd, 4)))
+            except Exception:
+                pass
+            continue
+        elif via_rule_idx < 0 and '"type":"RULE"' in hp and 'RADIUS' in line and '"DEFAULT"' in line:
+            via_rule_idx = i
+            continue
+    if not link_fp:
+        continue
+    if dt == 'DEVICE' and '"type":"META"' in hp:
+        try:
+            b = json.loads(line.split('||', 1)[1].rstrip('|'))
+            attrs = b.get('attributes') or {}
+            fpv = str(attrs.get('Footprint') or '').strip()
+            if fpv:
+                pcb_dev_fp[du] = fpv
+            else:
+                sch_devs_empty[du] = (dhi, i)
+        except Exception:
+            pass
+    elif dt == 'PCB':
+        if '"type":"COMPONENT"' in hp:
+            try:
+                hs, bs = line.split('||', 1)
+                h = json.loads(hs)
+                b = json.loads(bs.rstrip('|'))
+                cid = h.get('id')
+                attrs = b.get('attrs') or {}
+                if cid:
+                    pcb_comps[cid] = {'des': attrs.get('Designator'), 'uid': attrs.get('Unique ID'), 'dev': attrs.get('Device')}
+            except Exception:
+                pass
+        elif '"type":"ATTR"' in hp and ('"Designator"' in line or '"Unique ID"' in line or '"Device"' in line):
+            try:
+                b = json.loads(line.split('||', 1)[1].rstrip('|'))
+                pid = b.get('parentId')
+                if pid in pcb_comps:
+                    k = b.get('key')
+                    if k == 'Designator': pcb_comps[pid]['des'] = b.get('value')
+                    elif k == 'Unique ID': pcb_comps[pid]['uid'] = b.get('value')
+                    elif k == 'Device': pcb_comps[pid]['dev'] = b.get('value')
+            except Exception:
+                pass
+    elif dt == 'SCH_PAGE':
+        if '"type":"COMPONENT"' in hp:
+            try:
+                hs, bs = line.split('||', 1)
+                h = json.loads(hs)
+                b = json.loads(bs.rstrip('|'))
+                cid = h.get('id')
+                attrs = b.get('attrs') or {}
+                if cid:
+                    sch_comps[cid] = {'des': attrs.get('Designator'), 'uid': attrs.get('Unique ID'), 'dev': attrs.get('Device'), 'dev_attr_idx': -1}
+            except Exception:
+                pass
+        elif '"type":"ATTR"' in hp and ('"Designator"' in line or '"Unique ID"' in line or '"Device"' in line):
+            try:
+                b = json.loads(line.split('||', 1)[1].rstrip('|'))
+                pid = b.get('parentId')
+                if pid in sch_comps:
+                    k = b.get('key')
+                    if k == 'Designator': sch_comps[pid]['des'] = b.get('value')
+                    elif k == 'Unique ID': sch_comps[pid]['uid'] = b.get('value')
+                    elif k == 'Device':
+                        sch_comps[pid]['dev'] = b.get('value')
+                        sch_comps[pid]['dev_attr_idx'] = i
+            except Exception:
+                pass
+
+# Repair 1: Board binding
+if board_uuid and pcb_meta_bind:
+    for mi in pcb_meta_bind:
+        lines[mi] = lines[mi].replace('"board":""', f'"board":"{board_uuid}"')
+        bound_count += 1
+        changed = True
+
+# Repair 2: AD untouched factory default RoutingVias (50/28 mil locked)
+via_synced = False
+via_summary = ''
+if sync_via and via_rule_idx >= 0 and vias:
+    rl = lines[via_rule_idx]
+    rh, rb = rl.split('||', 1)
+    tail = '|' if rb.endswith('|') else ''
+    try:
+        robj = json.loads(rb.rstrip('|'))
+        rc = robj.get('ruleContext') or {}
+        if (robj.get('ruleState') == 'DEFAULT' and
+            abs(float(rc.get('minRadius', 0)) - 25.0) < 0.05 and
+            abs(float(rc.get('defRadius', 0)) - 25.0) < 0.05 and
+            abs(float(rc.get('maxRadius', 0)) - 25.0) < 0.05 and
+            abs(float(rc.get('minInner', 0)) - 14.0) < 0.05 and
+            abs(float(rc.get('defInner', 0)) - 14.0) < 0.05 and
+            abs(float(rc.get('maxInner', 0)) - 14.0) < 0.05):
+            min_r = round(min(min(v[0] for v in vias) / 2.0, 25.0), 4)
+            max_r = round(max(max(v[0] for v in vias) / 2.0, 25.0), 4)
+            min_i = round(min(min(v[1] for v in vias) / 2.0, 14.0), 4)
+            max_i = round(max(max(v[1] for v in vias) / 2.0, 14.0), 4)
+            if not (abs(min_r - 25.0) < 0.05 and abs(max_r - 25.0) < 0.05 and abs(min_i - 14.0) < 0.05 and abs(max_i - 14.0) < 0.05):
+                mode_od, mode_hd = Counter(vias).most_common(1)[0][0]
+                rc['minRadius'] = min_r
+                rc['defRadius'] = round(mode_od / 2.0, 4)
+                rc['maxRadius'] = max_r
+                rc['minInner'] = min_i
+                rc['defInner'] = round(mode_hd / 2.0, 4)
+                rc['maxInner'] = max_i
+                lines[via_rule_idx] = rh + '||' + json.dumps(robj, ensure_ascii=False, separators=(',', ':')) + tail
+                via_synced = True
+                via_summary = f"OD {round(min_r*2,2):g}..{round(max_r*2,2):g} / HD {round(min_i*2,2):g}..{round(max_i*2,2):g} mil (def {round(mode_od,2):g}/{round(mode_hd,2):g})"
+                changed = True
+    except Exception:
+        pass
+
+# Repair 3: SCH -> PCB footprint linking
+fp_linked = 0
+fp_total = 0
+dev_cloned = 0
+if link_fp and pcb_comps and sch_devs_empty:
+    pair_fps, uid_fps, des_fps = {}, {}, {}
+    for c in pcb_comps.values():
+        fp = pcb_dev_fp.get(c.get('dev'))
+        if not fp:
+            continue
+        u, d = c.get('uid'), c.get('des')
+        if u and d: pair_fps.setdefault((u, d), set()).add(fp)
+        if u: uid_fps.setdefault(u, set()).add(fp)
+        if d: des_fps.setdefault(d, set()).add(fp)
+
+    dev_to_fps = {}
+    comp_to_fp = {}
+    for cid, c in sch_comps.items():
+        if not c.get('des') or c.get('dev') not in sch_devs_empty:
+            continue
+        fp_total += 1
+        u, d = c.get('uid'), c.get('des')
+        fp = None
+        if u and d and len(pair_fps.get((u, d), ())) == 1:
+            fp = next(iter(pair_fps[(u, d)]))
+        elif u and len(uid_fps.get(u, ())) == 1:
+            fp = next(iter(uid_fps[u]))
+        elif d and len(des_fps.get(d, ())) == 1:
+            fp = next(iter(des_fps[d]))
+        if fp:
+            fp_linked += 1
+            comp_to_fp[cid] = fp
+            dev_to_fps.setdefault(c['dev'], set()).add(fp)
+
+    if fp_linked > 0:
+        cloned_map = {}
+        extra_ins = []
+        for sdev, fps in dev_to_fps.items():
+            fps_sorted = sorted(fps)
+            primary_fp = fps_sorted[0]
+            dhi, mi = sch_devs_empty[sdev]
+            mh, mb = lines[mi].split('||', 1)
+            mtail = '|' if mb.endswith('|') else ''
+            mobj = json.loads(mb.rstrip('|'))
+            mobj.setdefault('attributes', {})['Footprint'] = primary_fp
+            lines[mi] = mh + '||' + json.dumps(mobj, ensure_ascii=False, separators=(',', ':')) + mtail
+            cloned_map[(sdev, primary_fp)] = sdev
+            changed = True
+
+            if len(fps_sorted) > 1:
+                dhh, dhb = lines[dhi].split('||', 1)
+                dhtail = '|' if dhb.endswith('|') else ''
+                for extra_fp in fps_sorted[1:]:
+                    new_uuid = hashlib.sha256(f'{sdev}:{extra_fp}'.encode('utf-8')).hexdigest()[:16]
+                    cloned_map[(sdev, extra_fp)] = new_uuid
+                    dh2 = json.loads(dhb.rstrip('|'))
+                    dh2['uuid'] = new_uuid
+                    new_dh = dhh + '||' + json.dumps(dh2, ensure_ascii=False, separators=(',', ':')) + dhtail
+                    m2 = json.loads(mb.rstrip('|'))
+                    m2['title'] = (m2.get('title') or 'dev') + '_' + extra_fp[:4]
+                    m2.setdefault('attributes', {})['Footprint'] = extra_fp
+                    new_meta = mh + '||' + json.dumps(m2, ensure_ascii=False, separators=(',', ':')) + mtail
+                    extra_ins.append((mi, new_dh, new_meta))
+                    dev_cloned += 1
+
+        for cid, fp in comp_to_fp.items():
+            sc = sch_comps[cid]
+            tdev = cloned_map.get((sc['dev'], fp))
+            ai = sc.get('dev_attr_idx', -1)
+            if tdev and tdev != sc['dev'] and ai >= 0:
+                ah, ab = lines[ai].split('||', 1)
+                atail = '|' if ab.endswith('|') else ''
+                aobj = json.loads(ab.rstrip('|'))
+                aobj['value'] = tdev
+                lines[ai] = ah + '||' + json.dumps(aobj, ensure_ascii=False, separators=(',', ':')) + atail
+
+        for ins_after, dh_l, m_l in sorted(extra_ins, key=lambda x: x[0], reverse=True):
+            lines.insert(ins_after + 1, m_l)
+            lines.insert(ins_after + 1, dh_l)
+
+if changed:
+    open(epru_path, 'w', encoding='utf-8').write('\n'.join(lines))
+
+if rep_out:
+    rep = {
+        'board_bound': bound_count,
+        'via_rule_synced': via_synced,
+        'via_rule_summary': via_summary,
+        'footprints_linked': fp_linked,
+        'footprints_total': fp_total,
+        'devices_cloned': dev_cloned,
+    }
+    open(rep_out, 'w', encoding='utf-8').write(json.dumps(rep, ensure_ascii=False))
+PYEPRU
+    elif [ "$JSON_TOOL" = "node" ]; then
+      node - "$epru_file" "$SYNC_VIA_RULES" "$LINK_FOOTPRINTS" "${rep_out:-}" <<'NODEEPRU'
+const fs = require('fs');
+const crypto = require('crypto');
+const [epruPath, syncViaS, linkFpS, repOut] = process.argv.slice(2);
+const syncVia = syncViaS === 'true';
+const linkFp = linkFpS === 'true';
+
+const lines = fs.readFileSync(epruPath, 'utf8').split(/\r?\n/);
+let changed = false, boardUuid = null, boundCount = 0;
+let curDoc = null;
+const pcbDevFp = new Map(), pcbComps = new Map(), schDevsEmpty = new Map(), schComps = new Map();
+const pcbMetaBind = [], vias = [];
+let viaRuleIdx = -1;
+
+for (let i = 0; i < lines.length; i++) {
+  const line = lines[i];
+  if (line.length < 15 || !line.includes('||')) continue;
+  const hp = line.slice(0, 90);
+  const sep = line.indexOf('||');
+  if (hp.includes('"type":"DOCHEAD"')) {
+    try {
+      const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
+      curDoc = [b.docType || '', b.uuid || '', i];
+      if (curDoc[0] === 'BOARD' && !boardUuid && curDoc[1]) boardUuid = curDoc[1];
+    } catch { curDoc = null; }
+    continue;
+  }
+  if (!curDoc) continue;
+  const [dt, du, dhi] = curDoc;
+  if (dt === 'PCB' && hp.includes('"type":"META"') && line.includes('"board":""')) { pcbMetaBind.push(i); continue; }
+  if (dt === 'PCB' && syncVia) {
+    if (hp.includes('"type":"VIA"')) {
+      try {
+        const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
+        const od = Number(b.viaDiameter || 0), hd = Number(b.holeDiameter || 0);
+        if (od > 0 && hd > 0) vias.push([Number(od.toFixed(4)), Number(hd.toFixed(4))]);
+      } catch {}
+      continue;
+    } else if (viaRuleIdx < 0 && hp.includes('"type":"RULE"') && line.includes('RADIUS') && line.includes('"DEFAULT"')) {
+      viaRuleIdx = i; continue;
+    }
+  }
+  if (!linkFp) continue;
+  if (dt === 'DEVICE' && hp.includes('"type":"META"')) {
+    try {
+      const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
+      const fpv = String((b.attributes && b.attributes.Footprint) || '').trim();
+      if (fpv) pcbDevFp.set(du, fpv); else schDevsEmpty.set(du, [dhi, i]);
+    } catch {}
+  } else if (dt === 'PCB') {
+    if (hp.includes('"type":"COMPONENT"')) {
+      try {
+        const h = JSON.parse(line.slice(0, sep));
+        const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
+        const a = b.attrs || {};
+        if (h.id) pcbComps.set(h.id, { des: a.Designator, uid: a['Unique ID'], dev: a.Device });
+      } catch {}
+    } else if (hp.includes('"type":"ATTR"') && (line.includes('"Designator"') || line.includes('"Unique ID"') || line.includes('"Device"'))) {
+      try {
+        const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
+        const c = pcbComps.get(b.parentId);
+        if (c) {
+          if (b.key === 'Designator') c.des = b.value;
+          else if (b.key === 'Unique ID') c.uid = b.value;
+          else if (b.key === 'Device') c.dev = b.value;
         }
-        { print }
-      ' "$epru_file" > "${epru_file}.new"
-      mv "${epru_file}.new" "$epru_file"
+      } catch {}
+    }
+  } else if (dt === 'SCH_PAGE') {
+    if (hp.includes('"type":"COMPONENT"')) {
+      try {
+        const h = JSON.parse(line.slice(0, sep));
+        const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
+        const a = b.attrs || {};
+        if (h.id) schComps.set(h.id, { des: a.Designator, uid: a['Unique ID'], dev: a.Device, devAttrIdx: -1 });
+      } catch {}
+    } else if (hp.includes('"type":"ATTR"') && (line.includes('"Designator"') || line.includes('"Unique ID"') || line.includes('"Device"'))) {
+      try {
+        const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
+        const c = schComps.get(b.parentId);
+        if (c) {
+          if (b.key === 'Designator') c.des = b.value;
+          else if (b.key === 'Unique ID') c.uid = b.value;
+          else if (b.key === 'Device') { c.dev = b.value; c.devAttrIdx = i; }
+        }
+      } catch {}
+    }
+  }
+}
+
+if (boardUuid && pcbMetaBind.length > 0) {
+  for (const mi of pcbMetaBind) { lines[mi] = lines[mi].replace('"board":""', `"board":"${boardUuid}"`); boundCount++; changed = true; }
+}
+
+let viaSynced = false, viaSummary = '';
+if (syncVia && viaRuleIdx >= 0 && vias.length > 0) {
+  const rl = lines[viaRuleIdx];
+  const sep = rl.indexOf('||');
+  const rh = rl.slice(0, sep), rb = rl.slice(sep + 2);
+  const tail = rb.endsWith('|') ? '|' : '';
+  try {
+    const robj = JSON.parse(rb.replace(/\|$/, ''));
+    const rc = robj.ruleContext || {};
+    if (robj.ruleState === 'DEFAULT' &&
+        Math.abs(Number(rc.minRadius || 0) - 25) < 0.05 && Math.abs(Number(rc.defRadius || 0) - 25) < 0.05 && Math.abs(Number(rc.maxRadius || 0) - 25) < 0.05 &&
+        Math.abs(Number(rc.minInner || 0) - 14) < 0.05 && Math.abs(Number(rc.defInner || 0) - 14) < 0.05 && Math.abs(Number(rc.maxInner || 0) - 14) < 0.05) {
+      const minR = Number(Math.min(Math.min(...vias.map(v => v[0])) / 2, 25).toFixed(4));
+      const maxR = Number(Math.max(Math.max(...vias.map(v => v[0])) / 2, 25).toFixed(4));
+      const minI = Number(Math.min(Math.min(...vias.map(v => v[1])) / 2, 14).toFixed(4));
+      const maxI = Number(Math.max(Math.max(...vias.map(v => v[1])) / 2, 14).toFixed(4));
+      if (!(Math.abs(minR - 25) < 0.05 && Math.abs(maxR - 25) < 0.05 && Math.abs(minI - 14) < 0.05 && Math.abs(maxI - 14) < 0.05)) {
+        const cnt = new Map();
+        let bestK = '', bestC = -1;
+        for (const v of vias) {
+          const k = `${v[0]}|${v[1]}`;
+          const c = (cnt.get(k) || 0) + 1;
+          cnt.set(k, c);
+          if (c > bestC) { bestC = c; bestK = k; }
+        }
+        const [modeOd, modeHd] = bestK.split('|').map(Number);
+        rc.minRadius = minR; rc.defRadius = Number((modeOd / 2).toFixed(4)); rc.maxRadius = maxR;
+        rc.minInner = minI; rc.defInner = Number((modeHd / 2).toFixed(4)); rc.maxInner = maxI;
+        lines[viaRuleIdx] = rh + '||' + JSON.stringify(robj) + tail;
+        viaSynced = true;
+        viaSummary = `OD ${Number((minR*2).toFixed(2))}..${Number((maxR*2).toFixed(2))} / HD ${Number((minI*2).toFixed(2))}..${Number((maxI*2).toFixed(2))} mil (def ${Number(modeOd.toFixed(2))}/${Number(modeHd.toFixed(2))})`;
+        changed = true;
+      }
+    }
+  } catch {}
+}
+
+let fpLinked = 0, fpTotal = 0, devCloned = 0;
+if (linkFp && pcbComps.size > 0 && schDevsEmpty.size > 0) {
+  const addSet = (m, k, v) => { if (!m.has(k)) m.set(k, new Set()); m.get(k).add(v); };
+  const pairFps = new Map(), uidFps = new Map(), desFps = new Map();
+  for (const c of pcbComps.values()) {
+    const fp = pcbDevFp.get(c.dev);
+    if (!fp) continue;
+    if (c.uid && c.des) addSet(pairFps, `${c.uid}\t${c.des}`, fp);
+    if (c.uid) addSet(uidFps, c.uid, fp);
+    if (c.des) addSet(desFps, c.des, fp);
+  }
+  const devToFps = new Map(), compToFp = new Map();
+  for (const [cid, c] of schComps.entries()) {
+    if (!c.des || !schDevsEmpty.has(c.dev)) continue;
+    fpTotal++;
+    let fp = null;
+    const ps = (c.uid && c.des) ? pairFps.get(`${c.uid}\t${c.des}`) : null;
+    if (ps && ps.size === 1) fp = [...ps][0];
+    else if (c.uid && uidFps.get(c.uid) && uidFps.get(c.uid).size === 1) fp = [...uidFps.get(c.uid)][0];
+    else if (c.des && desFps.get(c.des) && desFps.get(c.des).size === 1) fp = [...desFps.get(c.des)][0];
+    if (fp) { fpLinked++; compToFp.set(cid, fp); addSet(devToFps, c.dev, fp); }
+  }
+  if (fpLinked > 0) {
+    const clonedMap = new Map(), extraIns = [];
+    for (const [sdev, fps] of devToFps.entries()) {
+      const sorted = [...fps].sort();
+      const [dhi, mi] = schDevsEmpty.get(sdev);
+      const mSep = lines[mi].indexOf('||');
+      const mh = lines[mi].slice(0, mSep), mb = lines[mi].slice(mSep + 2);
+      const mTail = mb.endsWith('|') ? '|' : '';
+      const mObj = JSON.parse(mb.replace(/\|$/, ''));
+      mObj.attributes = mObj.attributes || {};
+      mObj.attributes.Footprint = sorted[0];
+      lines[mi] = mh + '||' + JSON.stringify(mObj) + mTail;
+      clonedMap.set(`${sdev}:${sorted[0]}`, sdev);
+      changed = true;
+      if (sorted.length > 1) {
+        const dSep = lines[dhi].indexOf('||');
+        const dhh = lines[dhi].slice(0, dSep), dhb = lines[dhi].slice(dSep + 2);
+        const dhTail = dhb.endsWith('|') ? '|' : '';
+        for (let fi = 1; fi < sorted.length; fi++) {
+          const efp = sorted[fi];
+          const nu = crypto.createHash('sha256').update(`${sdev}:${efp}`).digest('hex').slice(0, 16);
+          clonedMap.set(`${sdev}:${efp}`, nu);
+          const dh2 = JSON.parse(dhb.replace(/\|$/, '')); dh2.uuid = nu;
+          const m2 = JSON.parse(mb.replace(/\|$/, ''));
+          m2.title = `${m2.title || 'dev'}_${efp.slice(0, 4)}`;
+          m2.attributes = m2.attributes || {}; m2.attributes.Footprint = efp;
+          extraIns.push([mi, dhh + '||' + JSON.stringify(dh2) + dhTail, mh + '||' + JSON.stringify(m2) + mTail]);
+          devCloned++;
+        }
+      }
+    }
+    for (const [cid, fp] of compToFp.entries()) {
+      const sc = schComps.get(cid);
+      const tdev = clonedMap.get(`${sc.dev}:${fp}`);
+      if (tdev && tdev !== sc.dev && sc.devAttrIdx >= 0) {
+        const ai = sc.devAttrIdx, aSep = lines[ai].indexOf('||');
+        const ah = lines[ai].slice(0, aSep), ab = lines[ai].slice(aSep + 2);
+        const aTail = ab.endsWith('|') ? '|' : '';
+        const aObj = JSON.parse(ab.replace(/\|$/, ''));
+        aObj.value = tdev;
+        lines[ai] = ah + '||' + JSON.stringify(aObj) + aTail;
+      }
+    }
+    extraIns.sort((a, b) => b[0] - a[0]);
+    for (const [insAfter, dhL, mL] of extraIns) {
+      lines.splice(insAfter + 1, 0, dhL, mL);
+    }
+  }
+}
+
+if (changed) fs.writeFileSync(epruPath, lines.join('\n'));
+if (repOut) {
+  fs.writeFileSync(repOut, JSON.stringify({
+    board_bound: boundCount, via_rule_synced: viaSynced, via_rule_summary: viaSummary,
+    footprints_linked: fpLinked, footprints_total: fpTotal, devices_cloned: devCloned,
+  }));
+}
+NODEEPRU
+    else
+      local board_uuid=""
+      board_uuid="$(grep -m1 '"docType":"BOARD"' "$epru_file" | sed -E 's/.*"uuid":"([^"]+)".*/\1/' || true)"
+      if [ -n "$board_uuid" ]; then
+        awk -v bu="$board_uuid" '
+          BEGIN { in_pcb = 0 }
+          /"docType":"PCB"/ { in_pcb = 1 }
+          /"docType":/ && !/"docType":"PCB"/ { in_pcb = 0 }
+          in_pcb && substr($0, 1, 60) ~ /"type":"META"/ {
+            sub(/"board":""/, "\"board\":\"" bu "\"")
+          }
+          { print }
+        ' "$epru_file" > "${epru_file}.new"
+        mv "${epru_file}.new" "$epru_file"
+      fi
     fi
   fi
 
@@ -444,6 +1086,8 @@ summary = {
     'blocked_cadence': sum(1 for r in results if r.get('status') == 'BLOCKED_CADENCE_BINARY'),
     'failed': sum(1 for r in results if r.get('status') == 'FAILED'),
     'cbb_verified': sum(1 for r in results if r.get('cbb_verified') is True),
+    'via_rules_synced': sum(1 for r in results if (r.get('repairs') or {}).get('via_rule_synced') is True),
+    'footprints_linked': sum(int((r.get('repairs') or {}).get('footprints_linked') or 0) for r in results),
 }
 
 report = {
@@ -467,7 +1111,7 @@ md = [
     f"- **Generated at**: `{report['generated_at']}`",
     f"- **Client**: `{dist} {ver}` (`{exe}`)",
     f"- **Runtime**: `Bash {bash_ver}`",
-    f"- **Summary**: Total **{summary['total']}** | Full Success **{summary['success_full']}** | Partial **{summary['partial']}** | Cadence Binary Blocked **{summary['blocked_cadence']}** | Failed **{summary['failed']}** | CBB Verified **{summary['cbb_verified']}**",
+    f"- **Summary**: Total **{summary['total']}** | Full Success **{summary['success_full']}** | Partial **{summary['partial']}** | Cadence Binary Blocked **{summary['blocked_cadence']}** | Failed **{summary['failed']}** | CBB Verified **{summary['cbb_verified']}** | AD Via Rules Synced **{summary['via_rules_synced']}** | SCH→PCB Footprints Linked **{summary['footprints_linked']}**",
     f"- **Elapsed**: {elapsed} s",
     '',
     '| # | Group | Project ID | Format | Status | Board (SCH/PCB) | CBB | DRC (SCH/PCB) | Note |',
@@ -507,6 +1151,11 @@ for r in results:
         pills.append(f'<span class="pill">SCH{"&#10003;" if rb.get("hasSchematic") else "&#10007;"} PCB{"&#10003;" if rb.get("hasPcb") else "&#10007;"}</span>')
     if r.get('cbb_verified'):
         pills.append('<span class="pill pill-cbb">CBB verified</span>')
+    rep = r.get('repairs') or {}
+    if rep.get('via_rule_synced'):
+        pills.append('<span class="pill pill-cbb">Via rule synced</span>')
+    if rep.get('footprints_linked'):
+        pills.append(f'<span class="pill pill-cbb">FP linked {rep.get("footprints_linked",0)}/{rep.get("footprints_total",0)}</span>')
     drc = r.get('drc') or {}
     if (drc.get('sch') or {}).get('ok'):
         sv = drc['sch']['value']
@@ -629,6 +1278,8 @@ const summary = {
   blocked_cadence: results.filter(r => r.status === 'BLOCKED_CADENCE_BINARY').length,
   failed: results.filter(r => r.status === 'FAILED').length,
   cbb_verified: results.filter(r => r.cbb_verified === true).length,
+  via_rules_synced: results.filter(r => r.repairs && r.repairs.via_rule_synced === true).length,
+  footprints_linked: results.reduce((acc, r) => acc + Number((r.repairs && r.repairs.footprints_linked) || 0), 0),
 };
 const report = {
   generated_at: new Date().toISOString().replace('T', ' ').slice(0, 19),
@@ -646,7 +1297,7 @@ const md = [
   '# EDA to EasyEDA Pro Conversion & Verification Report', '',
   `- **Generated at**: \`${report.generated_at}\``,
   `- **Client**: \`${dist} ${ver}\` (\`${exe}\`)`,
-  `- **Summary**: Total **${summary.total}** | Full Success **${summary.success_full}** | Partial **${summary.partial}** | Cadence Binary Blocked **${summary.blocked_cadence}** | Failed **${summary.failed}** | CBB Verified **${summary.cbb_verified}**`,
+  `- **Summary**: Total **${summary.total}** | Full Success **${summary.success_full}** | Partial **${summary.partial}** | Cadence Binary Blocked **${summary.blocked_cadence}** | Failed **${summary.failed}** | CBB Verified **${summary.cbb_verified}** | AD Via Rules Synced **${summary.via_rules_synced}** | SCH→PCB Footprints Linked **${summary.footprints_linked}**`,
   `- **Elapsed**: ${elapsed} s`, '',
   '| # | Group | Project ID | Format | Status | Board (SCH/PCB) | CBB | DRC (SCH/PCB) | Note |',
   '| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- |',
@@ -670,11 +1321,11 @@ NODEEOF
 append_record_json() {
   # Safely append one result object as JSON line
   local jsonl_file="$1"
-  local id="$2" short_id_v="$3" cat="$4" fmt="$5" st="$6" cbb_v="$7" board_json="$8" drc_json="$9" note="${10}" previews_csv="${11}"
+  local id="$2" short_id_v="$3" cat="$4" fmt="$5" st="$6" cbb_v="$7" board_json="$8" drc_json="$9" note="${10}" previews_csv="${11}" repairs_json="${12:-null}"
   if [ "$JSON_TOOL" = "python3" ]; then
     python3 -c '
 import sys, json
-p, idv, sid, cat, fmt, st, cbb, bjson, djson, note, prevs = sys.argv[1:12]
+p, idv, sid, cat, fmt, st, cbb, bjson, djson, note, prevs, rjson = sys.argv[1:13]
 rec = {
     "id": idv,
     "short_id": sid,
@@ -683,26 +1334,28 @@ rec = {
     "status": st,
     "cbb_verified": (cbb == "true"),
     "reimport_board": json.loads(bjson) if bjson and bjson != "null" else None,
+    "repairs": json.loads(rjson) if rjson and rjson != "null" else None,
     "drc": json.loads(djson) if djson and djson != "null" else None,
     "note": note,
     "previews": [x for x in prevs.split("|") if x],
 }
 with open(p, "a", encoding="utf-8") as f:
     f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-' "$jsonl_file" "$id" "$short_id_v" "$cat" "$fmt" "$st" "$cbb_v" "$board_json" "$drc_json" "$note" "$previews_csv"
+' "$jsonl_file" "$id" "$short_id_v" "$cat" "$fmt" "$st" "$cbb_v" "$board_json" "$drc_json" "$note" "$previews_csv" "$repairs_json"
   elif [ "$JSON_TOOL" = "node" ]; then
     node -e '
 const fs = require("fs");
-const [p, idv, sid, cat, fmt, st, cbb, bjson, djson, note, prevs] = process.argv.slice(1);
+const [p, idv, sid, cat, fmt, st, cbb, bjson, djson, note, prevs, rjson] = process.argv.slice(1);
 const rec = {
   id: idv, short_id: sid, category: cat, eda_format: fmt, status: st,
   cbb_verified: cbb === "true",
   reimport_board: bjson && bjson !== "null" ? JSON.parse(bjson) : null,
+  repairs: rjson && rjson !== "null" ? JSON.parse(rjson) : null,
   drc: djson && djson !== "null" ? JSON.parse(djson) : null,
   note, previews: prevs ? prevs.split("|").filter(Boolean) : []
 };
 fs.appendFileSync(p, JSON.stringify(rec) + "\n");
-' "$jsonl_file" "$id" "$short_id_v" "$cat" "$fmt" "$st" "$cbb_v" "$board_json" "$drc_json" "$note" "$previews_csv"
+' "$jsonl_file" "$id" "$short_id_v" "$cat" "$fmt" "$st" "$cbb_v" "$board_json" "$drc_json" "$note" "$previews_csv" "$repairs_json"
   fi
 }
 
@@ -770,11 +1423,22 @@ if [ "$CBB_ONLY" = "true" ]; then
     if [ -n "$ONLY_ID" ] && [ "$bn" != "$ONLY_ID" ] && [ "$clean_base" != "$ONLY_ID" ]; then continue; fi
     cat_name="default"
     dst_cbb="${OUT_SUB}/cbb/${cat_name}/${clean_base}_CBB.epro2"
-    if patch_epro2_and_cbb "$ef" "" "$dst_cbb"; then
-      echo "[CBB] ${cat_name}/${clean_base} -> ${dst_cbb}"
-      append_record_json "$JSONL_FILE" "$clean_base" "$clean_base" "$cat_name" "EasyEDA Pro (.epro2)" "SUCCESS" "true" "null" "null" "patched cbb_project=true" ""
+    rep_tmp="$(mktemp)"
+    if patch_epro2_and_cbb "$ef" "" "$dst_cbb" "$rep_tmp"; then
+      rep_json="$(cat "$rep_tmp")"
+      rm -f "$rep_tmp"
+      cbb_note="cbb_project=true"
+      v_sync="$(json_get "$rep_json" "via_rule_synced" 2>/dev/null || true)"
+      v_sum="$(json_get "$rep_json" "via_rule_summary" 2>/dev/null || true)"
+      fp_l="$(json_get "$rep_json" "footprints_linked" 2>/dev/null || true)"
+      fp_t="$(json_get "$rep_json" "footprints_total" 2>/dev/null || true)"
+      [ "$v_sync" = "true" ] && cbb_note="${cbb_note}; viaRule: ${v_sum}"
+      [ -n "$fp_l" ] && [ "$fp_l" != "0" ] && cbb_note="${cbb_note}; fpLinked: ${fp_l}/${fp_t}"
+      echo "[CBB] ${cat_name}/${clean_base} -> ${dst_cbb} (${cbb_note})"
+      append_record_json "$JSONL_FILE" "$clean_base" "$clean_base" "$cat_name" "EasyEDA Pro (.epro2)" "SUCCESS" "true" "null" "null" "$cbb_note" "" "$rep_json"
     else
-      append_record_json "$JSONL_FILE" "$clean_base" "$clean_base" "$cat_name" "EasyEDA Pro (.epro2)" "FAILED" "false" "null" "null" "cbb_project key not found" ""
+      rm -f "$rep_tmp"
+      append_record_json "$JSONL_FILE" "$clean_base" "$clean_base" "$cat_name" "EasyEDA Pro (.epro2)" "FAILED" "false" "null" "null" "cbb_project key not found" "" "null"
     fi
   done < "$EPRO2_LIST"
   rm -f "$EPRO2_LIST"
@@ -1088,7 +1752,10 @@ while IFS=$'\t' read -r CAT ORIG_NAME ENT_PATH IS_ARC; do
 
   CBB_TARGET=""
   [ "$CBB_MODE" = "true" ] && CBB_TARGET="$OUT_CBB"
-  patch_epro2_and_cbb "$OUT_EPRO2" "$OUT_EPRO2" "$CBB_TARGET"
+  REP_TMP="${P_STAGE}/repairs.json"
+  patch_epro2_and_cbb "$OUT_EPRO2" "$OUT_EPRO2" "$CBB_TARGET" "$REP_TMP"
+  REPAIRS_JSON="null"
+  [ -f "$REP_TMP" ] && REPAIRS_JSON="$(cat "$REP_TMP")"
 
   VERIFY_SRC="$OUT_EPRO2"
   [ "$CBB_MODE" = "true" ] && VERIFY_SRC="$OUT_CBB"
@@ -1110,6 +1777,27 @@ while IFS=$'\t' read -r CAT ORIG_NAME ENT_PATH IS_ARC; do
   [ -z "$BOARD_JSON" ] && BOARD_JSON="null"
   DRC_JSON="$(json_get "$VER_OUT" "value.drc")"
   [ -z "$DRC_JSON" ] && DRC_JSON="null"
+
+  if [ "$REIMP_ARG" != "null" ] && [ "$(json_get "$VER_OUT" "ok")" = "true" ]; then
+    REIMP_DIR="$(find "$P_REIMP" -maxdepth 1 -mindepth 1 -type d | head -n 1 || true)"
+    if [ -n "$REIMP_DIR" ] && find "$REIMP_DIR" -maxdepth 1 -type f -iname '*.eprj3' | grep -q .; then
+      rm -rf "$OUT_EPRJ3"
+      cp -R "$REIMP_DIR" "$OUT_EPRJ3"
+      reset_eprj3_cbb_flag "$OUT_EPRJ3"
+    fi
+  fi
+
+  V_SYNC="$(json_get "$REPAIRS_JSON" "via_rule_synced" 2>/dev/null || true)"
+  V_SUM="$(json_get "$REPAIRS_JSON" "via_rule_summary" 2>/dev/null || true)"
+  FP_L="$(json_get "$REPAIRS_JSON" "footprints_linked" 2>/dev/null || true)"
+  FP_T="$(json_get "$REPAIRS_JSON" "footprints_total" 2>/dev/null || true)"
+  DEV_C="$(json_get "$REPAIRS_JSON" "devices_cloned" 2>/dev/null || true)"
+  [ "$V_SYNC" = "true" ] && NOTE="${NOTE:+${NOTE}; }viaRule: ${V_SUM}"
+  if [ -n "$FP_L" ] && [ "$FP_L" != "0" ]; then
+    FP_TAG="fpLinked: ${FP_L}/${FP_T}"
+    [ -n "$DEV_C" ] && [ "$DEV_C" != "0" ] && FP_TAG="${FP_TAG} (${DEV_C} cloned)"
+    NOTE="${NOTE:+${NOTE}; }${FP_TAG}"
+  fi
 
   STATUS="SUCCESS"
   if [ "$IMP_MODE" = "paired" ] && [ -z "$PCB_PICK" ]; then
@@ -1134,8 +1822,8 @@ while IFS=$'\t' read -r CAT ORIG_NAME ENT_PATH IS_ARC; do
     fi
   fi
 
-  echo "  -> ${STATUS} | cbbVerified=${CBB_OK}"
-  append_record_json "$JSONL_FILE" "$SLUG" "$SID_SHORT" "$CAT" "$EDA_FMT" "$STATUS" "$CBB_OK" "$BOARD_JSON" "$DRC_JSON" "$NOTE" "$PREV_CSV"
+  echo "  -> ${STATUS} | cbbVerified=${CBB_OK} | viaRule=${V_SYNC:-false} | fp=${FP_L:-0}/${FP_T:-0}"
+  append_record_json "$JSONL_FILE" "$SLUG" "$SID_SHORT" "$CAT" "$EDA_FMT" "$STATUS" "$CBB_OK" "$BOARD_JSON" "$DRC_JSON" "$NOTE" "$PREV_CSV" "$REPAIRS_JSON"
   rm -rf "$P_STAGE"
 done < "$ENTRY_LIST"
 

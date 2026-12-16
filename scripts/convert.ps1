@@ -29,6 +29,10 @@ param(
 
     [switch]$RunDrc,
 
+    [switch]$NoSyncViaRules,
+
+    [switch]$NoLinkFootprints,
+
     [ValidateSet('auto', 'lceda-pro', 'easyeda-pro')]
     [string]$Edition = 'auto',
 
@@ -721,103 +725,578 @@ function Discover-SourceProjects {
     return $projects
 }
 
-function Patch-EpruBindBoard {
-    param([string]$EpruText)
-    $lines = $EpruText -split "`r?`n"
-    $boardUuid = $null
-    foreach ($line in $lines) {
-        if ($line.Contains('"docType":"BOARD"') -and $line.Contains('||')) {
-            $idx = $line.IndexOf('||')
-            $payload = $line.Substring($idx + 2).TrimEnd('|')
-            try {
-                $obj = $payload | ConvertFrom-Json
-                if ($obj.PSObject.Properties['uuid'] -and $obj.uuid) {
-                    $boardUuid = [string]$obj.uuid
-                    break
+function Get-Sha256Hex16 {
+    param([string]$InputText)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = $sha.ComputeHash($Utf8NoBom.GetBytes($InputText))
+        return ([System.BitConverter]::ToString($bytes) -replace '-', '').Substring(0, 16).ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Set-JsonProp {
+    param($Obj, [string]$Name, $Value)
+    if ($Obj.PSObject.Properties[$Name]) {
+        $Obj.$Name = $Value
+    } else {
+        $Obj | Add-Member -MemberType NoteProperty -Name $Name -Value $Value -Force
+    }
+}
+
+function Get-JsonProp {
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    if ($Obj.PSObject.Properties[$Name]) { return $Obj.$Name }
+    return $null
+}
+
+$script:RxViaDiam = New-Object System.Text.RegularExpressions.Regex('"viaDiameter"\s*:\s*([0-9]+(?:\.[0-9]+)?)', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+$script:RxHoleDiam = New-Object System.Text.RegularExpressions.Regex('"holeDiameter"\s*:\s*([0-9]+(?:\.[0-9]+)?)', [System.Text.RegularExpressions.RegexOptions]::Compiled)
+
+function Sync-AdDefaultViaRuleInLines {
+    param(
+        [System.Collections.Generic.List[string]]$Lines,
+        [bool]$CheckDocType = $true
+    )
+    $inv = [System.Globalization.CultureInfo]::InvariantCulture
+    $inPcb = (-not $CheckDocType)
+    $viaRuleIdx = -1
+    $viaCount = 0
+    $minOd = [double]::PositiveInfinity
+    $maxOd = 0.0
+    $minHd = [double]::PositiveInfinity
+    $maxHd = 0.0
+    $pairCounts = @{}
+
+    for ($i = 0; $i -lt $Lines.Count; $i++) {
+        $line = $Lines[$i]
+        if ($CheckDocType) {
+            if ($line.Contains('"docType":"PCB"')) { $inPcb = $true; continue }
+            elseif ($line.Contains('"docType":')) { $inPcb = $false; continue }
+        }
+        if (-not $inPcb) { continue }
+        $headLen = [Math]::Min(80, $line.Length)
+        if ($headLen -lt 15) { continue }
+        $headPrefix = $line.Substring(0, $headLen)
+
+        if ($headPrefix.Contains('"type":"VIA"')) {
+            $mOd = $script:RxViaDiam.Match($line)
+            $mHd = $script:RxHoleDiam.Match($line)
+            if ($mOd.Success -and $mHd.Success) {
+                $od = [double]::Parse($mOd.Groups[1].Value, $inv)
+                $hd = [double]::Parse($mHd.Groups[1].Value, $inv)
+                if ($od -gt 0 -and $hd -gt 0) {
+                    $viaCount++
+                    if ($od -lt $minOd) { $minOd = $od }
+                    if ($od -gt $maxOd) { $maxOd = $od }
+                    if ($hd -lt $minHd) { $minHd = $hd }
+                    if ($hd -gt $maxHd) { $maxHd = $hd }
+                    $pk = ([Math]::Round($od, 4).ToString($inv) + '|' + [Math]::Round($hd, 4).ToString($inv))
+                    if ($pairCounts.ContainsKey($pk)) { $pairCounts[$pk] = $pairCounts[$pk] + 1 } else { $pairCounts[$pk] = 1 }
                 }
-            } catch {}
+            }
+        } elseif ($viaRuleIdx -lt 0 -and $headPrefix.Contains('"type":"RULE"') -and $line.Contains('RADIUS') -and $line.Contains('"DEFAULT"') -and $line.Contains('||')) {
+            $viaRuleIdx = $i
         }
     }
-    if (-not $boardUuid) {
-        return [PSCustomObject]@{ Text = $EpruText; BoardUuid = $null; BoundCount = 0 }
+
+    if ($viaRuleIdx -lt 0 -or $viaCount -eq 0) {
+        return [PSCustomObject]@{ Synced = $false; Summary = ''; ViaCount = $viaCount }
     }
 
-    $inPcb = $false
+    $rLine = $Lines[$viaRuleIdx]
+    $sepIdx = $rLine.IndexOf('||')
+    $rh = $rLine.Substring(0, $sepIdx)
+    $rb = $rLine.Substring($sepIdx + 2)
+    $tail = if ($rb.EndsWith('|')) { '|' } else { '' }
+    try {
+        $robj = ($rb.TrimEnd('|')) | ConvertFrom-Json
+    } catch {
+        return [PSCustomObject]@{ Synced = $false; Summary = ''; ViaCount = $viaCount }
+    }
+    if ((Get-JsonProp -Obj $robj -Name 'ruleState') -ne 'DEFAULT') {
+        return [PSCustomObject]@{ Synced = $false; Summary = ''; ViaCount = $viaCount }
+    }
+    $rc = Get-JsonProp -Obj $robj -Name 'ruleContext'
+    if ($null -eq $rc) {
+        return [PSCustomObject]@{ Synced = $false; Summary = ''; ViaCount = $viaCount }
+    }
+
+    $mnR = [double](Get-JsonProp -Obj $rc -Name 'minRadius')
+    $dfR = [double](Get-JsonProp -Obj $rc -Name 'defRadius')
+    $mxR = [double](Get-JsonProp -Obj $rc -Name 'maxRadius')
+    $mnI = [double](Get-JsonProp -Obj $rc -Name 'minInner')
+    $dfI = [double](Get-JsonProp -Obj $rc -Name 'defInner')
+    $mxI = [double](Get-JsonProp -Obj $rc -Name 'maxInner')
+
+    # Strictly match untouched Altium factory default RoutingVias (locked 50/28 mil -> radii 25/14)
+    $isAdFactoryDefault = (
+        [Math]::Abs($mnR - 25.0) -lt 0.05 -and [Math]::Abs($dfR - 25.0) -lt 0.05 -and [Math]::Abs($mxR - 25.0) -lt 0.05 -and
+        [Math]::Abs($mnI - 14.0) -lt 0.05 -and [Math]::Abs($dfI - 14.0) -lt 0.05 -and [Math]::Abs($mxI - 14.0) -lt 0.05
+    )
+    if (-not $isAdFactoryDefault) {
+        return [PSCustomObject]@{ Synced = $false; Summary = ''; ViaCount = $viaCount }
+    }
+
+    $newMinR = [Math]::Round([Math]::Min($minOd / 2.0, 25.0), 4)
+    $newMaxR = [Math]::Round([Math]::Max($maxOd / 2.0, 25.0), 4)
+    $newMinI = [Math]::Round([Math]::Min($minHd / 2.0, 14.0), 4)
+    $newMaxI = [Math]::Round([Math]::Max($maxHd / 2.0, 14.0), 4)
+
+    # Skip if all actual vias already conform to 50/28 mil
+    if ([Math]::Abs($newMinR - 25.0) -lt 0.05 -and [Math]::Abs($newMaxR - 25.0) -lt 0.05 -and
+        [Math]::Abs($newMinI - 14.0) -lt 0.05 -and [Math]::Abs($newMaxI - 14.0) -lt 0.05) {
+        return [PSCustomObject]@{ Synced = $false; Summary = ''; ViaCount = $viaCount }
+    }
+
+    # Pick the board's most common via size as the new default (preferred) via rule
+    $bestKey = ''
+    $bestCnt = -1
+    foreach ($kv in $pairCounts.GetEnumerator()) {
+        if ($kv.Value -gt $bestCnt) {
+            $bestCnt = $kv.Value
+            $bestKey = [string]$kv.Key
+        }
+    }
+    $bestParts = $bestKey -split '\|'
+    $modeOd = [double]::Parse($bestParts[0], $inv)
+    $modeHd = [double]::Parse($bestParts[1], $inv)
+    $newDefR = [Math]::Round($modeOd / 2.0, 4)
+    $newDefI = [Math]::Round($modeHd / 2.0, 4)
+
+    Set-JsonProp -Obj $rc -Name 'minRadius' -Value $newMinR
+    Set-JsonProp -Obj $rc -Name 'defRadius' -Value $newDefR
+    Set-JsonProp -Obj $rc -Name 'maxRadius' -Value $newMaxR
+    Set-JsonProp -Obj $rc -Name 'minInner'  -Value $newMinI
+    Set-JsonProp -Obj $rc -Name 'defInner'  -Value $newDefI
+    Set-JsonProp -Obj $rc -Name 'maxInner'  -Value $newMaxI
+
+    $Lines[$viaRuleIdx] = $rh + '||' + ($robj | ConvertTo-Json -Compress -Depth 20) + $tail
+    $sum = ('OD {0}..{1} / HD {2}..{3} mil (def {4}/{5})' -f `
+        ([Math]::Round($newMinR * 2.0, 2).ToString($inv)), `
+        ([Math]::Round($newMaxR * 2.0, 2).ToString($inv)), `
+        ([Math]::Round($newMinI * 2.0, 2).ToString($inv)), `
+        ([Math]::Round($newMaxI * 2.0, 2).ToString($inv)), `
+        ([Math]::Round($modeOd, 2).ToString($inv)), `
+        ([Math]::Round($modeHd, 2).ToString($inv)))
+    return [PSCustomObject]@{ Synced = $true; Summary = $sum; ViaCount = $viaCount }
+}
+
+function Repair-EpruContent {
+    param(
+        [string]$EpruText,
+        [bool]$SyncViaRules = $true,
+        [bool]$LinkFootprints = $true
+    )
+    $rawLines = $EpruText -split "`r?`n"
+    $lines = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($rl in $rawLines) { [void]$lines.Add($rl) }
+
+    $changed = $false
+    $boardUuid = $null
     $boundCount = 0
-    for ($i = 0; $i -lt $lines.Length; $i++) {
+
+    # Pass 1: find BOARD UUID, bind PCB META board, and collect SCH/PCB component & device indices
+    $curDocType = ''
+    $curDocUuid = ''
+    $curDocHeadIdx = -1
+
+    $pcbDevFp = @{}      # pcb_dev_uuid -> fp_uuid
+    $pcbComps = @{}      # comp_id -> @{ des; uid; dev }
+    $schDevsEmpty = @{}  # sch_dev_uuid -> @{ docHeadIdx; metaIdx }
+    $schComps = @{}      # comp_id -> @{ des; uid; dev; devAttrIdx }
+    $pcbMetaToBind = New-Object 'System.Collections.Generic.List[int]'
+
+    for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
-        if ($line.Contains('"docType":"PCB"')) {
-            $inPcb = $true
-        } elseif ($line.Contains('"docType":') -and (-not $line.Contains('"docType":"PCB"'))) {
-            $inPcb = $false
-        } elseif ($inPcb -and $line.Length -gt 20 -and $line.Substring(0, [Math]::Min(60, $line.Length)).Contains('"type":"META"') -and $line.Contains('||')) {
-            if ($line.Contains('"board":""')) {
-                $lines[$i] = $line.Replace('"board":""', ('"board":"' + $boardUuid + '"'))
-                $boundCount++
+        if ($line.Length -lt 15 -or (-not $line.Contains('||'))) { continue }
+        $headLen = [Math]::Min(90, $line.Length)
+        $hp = $line.Substring(0, $headLen)
+
+        if ($hp.Contains('"type":"DOCHEAD"')) {
+            $sep = $line.IndexOf('||')
+            try {
+                $b = ($line.Substring($sep + 2).TrimEnd('|')) | ConvertFrom-Json
+                $curDocType = [string](Get-JsonProp -Obj $b -Name 'docType')
+                $curDocUuid = [string](Get-JsonProp -Obj $b -Name 'uuid')
+                $curDocHeadIdx = $i
+                if ($curDocType -eq 'BOARD' -and (-not $boardUuid) -and $curDocUuid) {
+                    $boardUuid = $curDocUuid
+                }
+            } catch {
+                $curDocType = ''
+                $curDocUuid = ''
+                $curDocHeadIdx = -1
+            }
+            continue
+        }
+
+        if ($curDocType -eq 'PCB' -and $hp.Contains('"type":"META"') -and $line.Contains('"board":""')) {
+            [void]$pcbMetaToBind.Add($i)
+            continue
+        }
+
+        if (-not $LinkFootprints) { continue }
+
+        if ($curDocType -eq 'DEVICE' -and $hp.Contains('"type":"META"')) {
+            $sep = $line.IndexOf('||')
+            try {
+                $b = ($line.Substring($sep + 2).TrimEnd('|')) | ConvertFrom-Json
+                $attrs = Get-JsonProp -Obj $b -Name 'attributes'
+                $fpVal = [string](Get-JsonProp -Obj $attrs -Name 'Footprint')
+                if ($fpVal -and $fpVal.Trim()) {
+                    $pcbDevFp[$curDocUuid] = $fpVal.Trim()
+                } else {
+                    $schDevsEmpty[$curDocUuid] = @{ docHeadIdx = $curDocHeadIdx; metaIdx = $i }
+                }
+            } catch {}
+        } elseif ($curDocType -eq 'PCB') {
+            if ($hp.Contains('"type":"COMPONENT"')) {
+                $sep = $line.IndexOf('||')
+                try {
+                    $h = ($line.Substring(0, $sep)) | ConvertFrom-Json
+                    $b = ($line.Substring($sep + 2).TrimEnd('|')) | ConvertFrom-Json
+                    $cid = [string](Get-JsonProp -Obj $h -Name 'id')
+                    $attrs = Get-JsonProp -Obj $b -Name 'attrs'
+                    if ($cid) {
+                        $pcbComps[$cid] = @{
+                            des = [string](Get-JsonProp -Obj $attrs -Name 'Designator')
+                            uid = [string](Get-JsonProp -Obj $attrs -Name 'Unique ID')
+                            dev = [string](Get-JsonProp -Obj $attrs -Name 'Device')
+                        }
+                    }
+                } catch {}
+            } elseif ($hp.Contains('"type":"ATTR"') -and ($line.Contains('"Designator"') -or $line.Contains('"Unique ID"') -or $line.Contains('"Device"'))) {
+                $sep = $line.IndexOf('||')
+                try {
+                    $b = ($line.Substring($sep + 2).TrimEnd('|')) | ConvertFrom-Json
+                    $parentId = [string](Get-JsonProp -Obj $b -Name 'parentId')
+                    if ($parentId -and $pcbComps.ContainsKey($parentId)) {
+                        $k = [string](Get-JsonProp -Obj $b -Name 'key')
+                        $v = [string](Get-JsonProp -Obj $b -Name 'value')
+                        if ($k -eq 'Designator') { $pcbComps[$parentId]['des'] = $v }
+                        elseif ($k -eq 'Unique ID') { $pcbComps[$parentId]['uid'] = $v }
+                        elseif ($k -eq 'Device') { $pcbComps[$parentId]['dev'] = $v }
+                    }
+                } catch {}
+            }
+        } elseif ($curDocType -eq 'SCH_PAGE') {
+            if ($hp.Contains('"type":"COMPONENT"')) {
+                $sep = $line.IndexOf('||')
+                try {
+                    $h = ($line.Substring(0, $sep)) | ConvertFrom-Json
+                    $b = ($line.Substring($sep + 2).TrimEnd('|')) | ConvertFrom-Json
+                    $cid = [string](Get-JsonProp -Obj $h -Name 'id')
+                    $attrs = Get-JsonProp -Obj $b -Name 'attrs'
+                    if ($cid) {
+                        $schComps[$cid] = @{
+                            des        = [string](Get-JsonProp -Obj $attrs -Name 'Designator')
+                            uid        = [string](Get-JsonProp -Obj $attrs -Name 'Unique ID')
+                            dev        = [string](Get-JsonProp -Obj $attrs -Name 'Device')
+                            devAttrIdx = -1
+                        }
+                    }
+                } catch {}
+            } elseif ($hp.Contains('"type":"ATTR"') -and ($line.Contains('"Designator"') -or $line.Contains('"Unique ID"') -or $line.Contains('"Device"'))) {
+                $sep = $line.IndexOf('||')
+                try {
+                    $b = ($line.Substring($sep + 2).TrimEnd('|')) | ConvertFrom-Json
+                    $parentId = [string](Get-JsonProp -Obj $b -Name 'parentId')
+                    if ($parentId -and $schComps.ContainsKey($parentId)) {
+                        $k = [string](Get-JsonProp -Obj $b -Name 'key')
+                        $v = [string](Get-JsonProp -Obj $b -Name 'value')
+                        if ($k -eq 'Designator') { $schComps[$parentId]['des'] = $v }
+                        elseif ($k -eq 'Unique ID') { $schComps[$parentId]['uid'] = $v }
+                        elseif ($k -eq 'Device') {
+                            $schComps[$parentId]['dev'] = $v
+                            $schComps[$parentId]['devAttrIdx'] = $i
+                        }
+                    }
+                } catch {}
             }
         }
     }
+
+    # Repair 1: Bind PCB META -> primary Board UUID
+    if ($boardUuid -and $pcbMetaToBind.Count -gt 0) {
+        foreach ($mi in $pcbMetaToBind) {
+            $lines[$mi] = $lines[$mi].Replace('"board":""', ('"board":"' + $boardUuid + '"'))
+            $boundCount++
+            $changed = $true
+        }
+    }
+
+    # Repair 2: Sync untouched Altium factory default RoutingVias (50/28 mil locked)
+    $viaSynced = $false
+    $viaSummary = ''
+    if ($SyncViaRules) {
+        $vr = Sync-AdDefaultViaRuleInLines -Lines $lines -CheckDocType $true
+        if ($vr.Synced) {
+            $viaSynced = $true
+            $viaSummary = $vr.Summary
+            $changed = $true
+        }
+    }
+
+    # Repair 3: Link empty SCH DEVICE Footprints to matching PCB FOOTPRINT UUIDs
+    $fpLinked = 0
+    $fpTotal = 0
+    $devCloned = 0
+    if ($LinkFootprints -and $pcbComps.Count -gt 0 -and $schDevsEmpty.Count -gt 0) {
+        $pairFps = @{}
+        $uidFps = @{}
+        $desFps = @{}
+        foreach ($pc in $pcbComps.Values) {
+            $pdev = $pc['dev']
+            if (-not $pdev -or (-not $pcbDevFp.ContainsKey($pdev))) { continue }
+            $fp = $pcbDevFp[$pdev]
+            $u = $pc['uid']
+            $d = $pc['des']
+            if ($u -and $d) {
+                $pk = $u + "`t" + $d
+                if (-not $pairFps.ContainsKey($pk)) { $pairFps[$pk] = @{} }
+                $pairFps[$pk][$fp] = $true
+            }
+            if ($u) {
+                if (-not $uidFps.ContainsKey($u)) { $uidFps[$u] = @{} }
+                $uidFps[$u][$fp] = $true
+            }
+            if ($d) {
+                if (-not $desFps.ContainsKey($d)) { $desFps[$d] = @{} }
+                $desFps[$d][$fp] = $true
+            }
+        }
+
+        $devToFps = @{}    # sch_dev_uuid -> hashtable of fp_uuid -> $true
+        $compToFp = @{}    # sch_comp_id -> fp_uuid
+        foreach ($kv in $schComps.GetEnumerator()) {
+            $cid = [string]$kv.Key
+            $sc = $kv.Value
+            if (-not $sc['des']) { continue }
+            $sdev = $sc['dev']
+            if (-not $sdev -or (-not $schDevsEmpty.ContainsKey($sdev))) { continue }
+            $fpTotal++
+
+            $u = $sc['uid']
+            $d = $sc['des']
+            $fp = $null
+            if ($u -and $d) {
+                $pk = $u + "`t" + $d
+                if ($pairFps.ContainsKey($pk) -and $pairFps[$pk].Count -eq 1) {
+                    $fp = @($pairFps[$pk].Keys)[0]
+                }
+            }
+            if (-not $fp -and $u -and $uidFps.ContainsKey($u) -and $uidFps[$u].Count -eq 1) {
+                $fp = @($uidFps[$u].Keys)[0]
+            }
+            if (-not $fp -and $d -and $desFps.ContainsKey($d) -and $desFps[$d].Count -eq 1) {
+                $fp = @($desFps[$d].Keys)[0]
+            }
+
+            if ($fp) {
+                $fpLinked++
+                $compToFp[$cid] = $fp
+                if (-not $devToFps.ContainsKey($sdev)) { $devToFps[$sdev] = @{} }
+                $devToFps[$sdev][$fp] = $true
+            }
+        }
+
+        if ($fpLinked -gt 0) {
+            $clonedDevMap = @{}  # "sdev:fp" -> target_dev_uuid
+            $extraInserts = New-Object System.Collections.ArrayList
+
+            foreach ($kv in $devToFps.GetEnumerator()) {
+                $sdev = [string]$kv.Key
+                $fpsSorted = @($kv.Value.Keys | Sort-Object)
+                $primaryFp = [string]$fpsSorted[0]
+                $info = $schDevsEmpty[$sdev]
+                $mi = [int]$info['metaIdx']
+                $dhi = [int]$info['docHeadIdx']
+
+                $mLine = $lines[$mi]
+                $sep = $mLine.IndexOf('||')
+                $mh = $mLine.Substring(0, $sep)
+                $mb = $mLine.Substring($sep + 2)
+                $mTail = if ($mb.EndsWith('|')) { '|' } else { '' }
+                $mBodyRaw = $mb.TrimEnd('|')
+
+                $mObj = $mBodyRaw | ConvertFrom-Json
+                if (-not (Get-JsonProp -Obj $mObj -Name 'attributes')) {
+                    Set-JsonProp -Obj $mObj -Name 'attributes' -Value ([PSCustomObject]@{})
+                }
+                Set-JsonProp -Obj $mObj.attributes -Name 'Footprint' -Value $primaryFp
+                $lines[$mi] = $mh + '||' + ($mObj | ConvertTo-Json -Compress -Depth 20) + $mTail
+                $clonedDevMap[($sdev + ':' + $primaryFp)] = $sdev
+                $changed = $true
+
+                if ($fpsSorted.Count -gt 1) {
+                    $dhLine = $lines[$dhi]
+                    $dhSep = $dhLine.IndexOf('||')
+                    $dhh = $dhLine.Substring(0, $dhSep)
+                    $dhb = $dhLine.Substring($dhSep + 2)
+                    $dhTail = if ($dhb.EndsWith('|')) { '|' } else { '' }
+                    $dhBodyRaw = $dhb.TrimEnd('|')
+
+                    for ($fi = 1; $fi -lt $fpsSorted.Count; $fi++) {
+                        $extraFp = [string]$fpsSorted[$fi]
+                        $newUuid = Get-Sha256Hex16 -InputText ($sdev + ':' + $extraFp)
+                        $clonedDevMap[($sdev + ':' + $extraFp)] = $newUuid
+
+                        $dhObj2 = $dhBodyRaw | ConvertFrom-Json
+                        Set-JsonProp -Obj $dhObj2 -Name 'uuid' -Value $newUuid
+                        $newDhLine = $dhh + '||' + ($dhObj2 | ConvertTo-Json -Compress -Depth 20) + $dhTail
+
+                        $mObj2 = $mBodyRaw | ConvertFrom-Json
+                        $origTitle = [string](Get-JsonProp -Obj $mObj2 -Name 'title')
+                        if (-not $origTitle) { $origTitle = 'dev' }
+                        $fpTag = if ($extraFp.Length -ge 4) { $extraFp.Substring(0, 4) } else { $extraFp }
+                        Set-JsonProp -Obj $mObj2 -Name 'title' -Value ($origTitle + '_' + $fpTag)
+                        if (-not (Get-JsonProp -Obj $mObj2 -Name 'attributes')) {
+                            Set-JsonProp -Obj $mObj2 -Name 'attributes' -Value ([PSCustomObject]@{})
+                        }
+                        Set-JsonProp -Obj $mObj2.attributes -Name 'Footprint' -Value $extraFp
+                        $newMetaLine = $mh + '||' + ($mObj2 | ConvertTo-Json -Compress -Depth 20) + $mTail
+
+                        [void]$extraInserts.Add([PSCustomObject]@{
+                            InsertAfter = $mi
+                            DhLine      = $newDhLine
+                            MetaLine    = $newMetaLine
+                        })
+                        $devCloned++
+                    }
+                }
+            }
+
+            # Repoint SCH component ATTR Device lines that moved to cloned DEVICE docs
+            foreach ($kv in $compToFp.GetEnumerator()) {
+                $cid = [string]$kv.Key
+                $fp = [string]$kv.Value
+                $sc = $schComps[$cid]
+                $targetDev = $clonedDevMap[($sc['dev'] + ':' + $fp)]
+                $ai = [int]$sc['devAttrIdx']
+                if ($targetDev -and $targetDev -ne $sc['dev'] -and $ai -ge 0) {
+                    $aLine = $lines[$ai]
+                    $aSep = $aLine.IndexOf('||')
+                    $ah = $aLine.Substring(0, $aSep)
+                    $ab = $aLine.Substring($aSep + 2)
+                    $aTail = if ($ab.EndsWith('|')) { '|' } else { '' }
+                    $aObj = ($ab.TrimEnd('|')) | ConvertFrom-Json
+                    Set-JsonProp -Obj $aObj -Name 'value' -Value $targetDev
+                    $lines[$ai] = $ah + '||' + ($aObj | ConvertTo-Json -Compress -Depth 20) + $aTail
+                }
+            }
+
+            # Insert cloned DEVICE docs after their source META in reverse index order
+            if ($extraInserts.Count -gt 0) {
+                $sortedIns = @($extraInserts | Sort-Object -Property InsertAfter -Descending)
+                foreach ($ins in $sortedIns) {
+                    $lines.Insert($ins.InsertAfter + 1, $ins.MetaLine)
+                    $lines.Insert($ins.InsertAfter + 1, $ins.DhLine)
+                }
+            }
+        }
+    }
+
     return [PSCustomObject]@{
-        Text       = ($lines -join "`n")
-        BoardUuid  = $boardUuid
-        BoundCount = $boundCount
+        Text             = if ($changed) { ($lines -join "`n") } else { $EpruText }
+        Changed          = $changed
+        BoardUuid        = $boardUuid
+        BoundCount       = $boundCount
+        ViaRuleSynced    = $viaSynced
+        ViaRuleSummary   = $viaSummary
+        FootprintsLinked = $fpLinked
+        FootprintsTotal  = $fpTotal
+        DevicesCloned    = $devCloned
     }
 }
 
 function Repair-Eprj3BoardBinding {
-    param([string]$Eprj3Dir)
+    param(
+        [string]$Eprj3Dir,
+        [bool]$SyncViaRules = $true
+    )
     $eprj3Files = @(Get-ChildItem -LiteralPath $Eprj3Dir -Filter '*.eprj3' -File -ErrorAction SilentlyContinue)
-    if ($eprj3Files.Count -eq 0) { return [PSCustomObject]@{ BoardUuid = $null; Patched = 0 } }
+    if ($eprj3Files.Count -eq 0) { return [PSCustomObject]@{ BoardUuid = $null; Patched = 0; ViaRuleSynced = $false } }
     $eprj3File = $eprj3Files[0].FullName
     $raw = Read-Utf8Text -Path $eprj3File
     $data = $raw | ConvertFrom-Json
-    if (-not $data.profile -or -not $data.profile.boards -or -not $data.profile.pcbs) {
-        return [PSCustomObject]@{ BoardUuid = $null; Patched = 0 }
-    }
-    $boardProps = @($data.profile.boards.PSObject.Properties)
-    $pcbProps = @($data.profile.pcbs.PSObject.Properties)
-    if ($boardProps.Count -eq 0 -or $pcbProps.Count -eq 0) {
-        return [PSCustomObject]@{ BoardUuid = $null; Patched = 0 }
-    }
-    $boardUuid = [string]$boardProps[0].Name
+    $boardUuid = $null
     $patched = 0
-    foreach ($pp in $pcbProps) {
-        if (-not $pp.Value.board) {
-            $pp.Value.board = $boardUuid
-            $patched++
+    if ($data.profile -and $data.profile.boards -and $data.profile.pcbs) {
+        $boardProps = @($data.profile.boards.PSObject.Properties)
+        $pcbProps = @($data.profile.pcbs.PSObject.Properties)
+        if ($boardProps.Count -gt 0 -and $pcbProps.Count -gt 0) {
+            $boardUuid = [string]$boardProps[0].Name
+            foreach ($pp in $pcbProps) {
+                if (-not $pp.Value.board) {
+                    $pp.Value.board = $boardUuid
+                    $patched++
+                }
+            }
+            if ($patched -gt 0) {
+                $jsonOut = $data | ConvertTo-Json -Depth 20
+                Write-Utf8NoBom -Path $eprj3File -Text $jsonOut
+            }
         }
     }
-    if ($patched -gt 0) {
-        $jsonOut = $data | ConvertTo-Json -Depth 20
-        Write-Utf8NoBom -Path $eprj3File -Text $jsonOut
-    }
+    $viaSynced = $false
     $pcbDir = Join-Path $Eprj3Dir 'pcb'
     if (Test-Path -LiteralPath $pcbDir) {
         $epcbs = @(Get-ChildItem -LiteralPath $pcbDir -Filter '*.epcb2' -File -ErrorAction SilentlyContinue)
         foreach ($ep in $epcbs) {
             $txt = Read-Utf8Text -Path $ep.FullName
-            $lines = $txt -split "`r?`n"
+            $rawLines = $txt -split "`r?`n"
+            $lineList = New-Object 'System.Collections.Generic.List[string]'
+            foreach ($rl in $rawLines) { [void]$lineList.Add($rl) }
             $changed = $false
-            for ($i = 0; $i -lt $lines.Length; $i++) {
-                $l = $lines[$i]
-                if ($l.Length -gt 20 -and $l.Substring(0, [Math]::Min(60, $l.Length)).Contains('"type":"META"') -and $l.Contains('"board":""')) {
-                    $lines[$i] = $l.Replace('"board":""', ('"board":"' + $boardUuid + '"'))
+            if ($boardUuid) {
+                for ($i = 0; $i -lt $lineList.Count; $i++) {
+                    $l = $lineList[$i]
+                    if ($l.Length -gt 20 -and $l.Substring(0, [Math]::Min(60, $l.Length)).Contains('"type":"META"') -and $l.Contains('"board":""')) {
+                        $lineList[$i] = $l.Replace('"board":""', ('"board":"' + $boardUuid + '"'))
+                        $changed = $true
+                    }
+                }
+            }
+            if ($SyncViaRules) {
+                $vr = Sync-AdDefaultViaRuleInLines -Lines $lineList -CheckDocType $false
+                if ($vr.Synced) {
                     $changed = $true
+                    $viaSynced = $true
                 }
             }
             if ($changed) {
-                Write-Utf8NoBom -Path $ep.FullName -Text ($lines -join "`n")
+                Write-Utf8NoBom -Path $ep.FullName -Text ($lineList -join "`n")
             }
         }
     }
-    return [PSCustomObject]@{ BoardUuid = $boardUuid; Patched = $patched }
+    return [PSCustomObject]@{ BoardUuid = $boardUuid; Patched = $patched; ViaRuleSynced = $viaSynced }
+}
+
+function Reset-Eprj3CbbFlag {
+    param([string]$Eprj3Dir)
+    $eprj3Files = @(Get-ChildItem -LiteralPath $Eprj3Dir -Filter '*.eprj3' -File -ErrorAction SilentlyContinue)
+    foreach ($ef in $eprj3Files) {
+        try {
+            $raw = Read-Utf8Text -Path $ef.FullName
+            $obj = $raw | ConvertFrom-Json
+            if ($obj -and $obj.PSObject.Properties['cbb_project'] -and ($obj.cbb_project -eq 1 -or $obj.cbb_project -eq $true)) {
+                $obj.cbb_project = 0
+                Write-Utf8NoBom -Path $ef.FullName -Text ($obj | ConvertTo-Json -Depth 20)
+            }
+        } catch {}
+    }
 }
 
 function Process-Epro2Archive {
     param(
         [string]$SourceEpro2,
         [string]$NormalOutPath,
-        [string]$CbbOutPath
+        [string]$CbbOutPath,
+        [bool]$SyncViaRules = $true,
+        [bool]$LinkFootprints = $true
     )
     $entries = New-Object System.Collections.ArrayList
     $za = [System.IO.Compression.ZipFile]::OpenRead($SourceEpro2)
@@ -838,6 +1317,11 @@ function Process-Epro2Archive {
 
     $boardUuid = $null
     $boundCount = 0
+    $viaRuleSynced = $false
+    $viaRuleSummary = ''
+    $fpLinked = 0
+    $fpTotal = 0
+    $devCloned = 0
     $patchedCbb = $false
 
     $normList = New-Object System.Collections.ArrayList
@@ -848,10 +1332,15 @@ function Process-Epro2Archive {
         $normBytes = $ent.Bytes
         if ($name.ToLowerInvariant().EndsWith('.epru')) {
             $text = [System.Text.Encoding]::UTF8.GetString($normBytes)
-            $res = Patch-EpruBindBoard -EpruText $text
+            $res = Repair-EpruContent -EpruText $text -SyncViaRules $SyncViaRules -LinkFootprints $LinkFootprints
             $boardUuid = $res.BoardUuid
             $boundCount = $res.BoundCount
-            if ($boundCount -gt 0) {
+            $viaRuleSynced = $res.ViaRuleSynced
+            $viaRuleSummary = $res.ViaRuleSummary
+            $fpLinked = $res.FootprintsLinked
+            $fpTotal = $res.FootprintsTotal
+            $devCloned = $res.DevicesCloned
+            if ($res.Changed) {
                 $normBytes = $Utf8NoBom.GetBytes($res.Text)
             }
         }
@@ -914,9 +1403,14 @@ function Process-Epro2Archive {
     }
 
     return [PSCustomObject]@{
-        BoardUuid  = $boardUuid
-        BoundCount = $boundCount
-        PatchedCbb = $patchedCbb
+        BoardUuid        = $boardUuid
+        BoundCount       = $boundCount
+        ViaRuleSynced    = $viaRuleSynced
+        ViaRuleSummary   = $viaRuleSummary
+        FootprintsLinked = $fpLinked
+        FootprintsTotal  = $fpTotal
+        DevicesCloned    = $devCloned
+        PatchedCbb       = $patchedCbb
     }
 }
 
@@ -933,7 +1427,9 @@ function Write-ReportFiles {
     [void]$md.Add('- **Generated at**: `' + $Report.generated_at + '`')
     [void]$md.Add('- **Client**: `' + $Report.client_distribution + ' ' + $Report.client_version + '` (`' + $Report.client_executable + '`)')
     [void]$md.Add('- **Runtime**: `PowerShell ' + $Report.shell_version + '` (zero Python / zero Node)')
-    [void]$md.Add(('- **Summary**: Total **{0}** | Full Success **{1}** | Partial **{2}** | Cadence Binary Blocked **{3}** | Failed **{4}** | CBB Verified **{5}**' -f $s.total, $s.success_full, $s.partial, $s.blocked_cadence, $s.failed, $s.cbb_verified))
+    $viaSum = if ($s.PSObject.Properties['via_rules_synced']) { $s.via_rules_synced } else { 0 }
+    $fpSum = if ($s.PSObject.Properties['footprints_linked']) { $s.footprints_linked } else { 0 }
+    [void]$md.Add(('- **Summary**: Total **{0}** | Full Success **{1}** | Partial **{2}** | Cadence Binary Blocked **{3}** | Failed **{4}** | CBB Verified **{5}** | AD Via Rules Synced **{6}** | SCH→PCB Footprints Linked **{7}**' -f $s.total, $s.success_full, $s.partial, $s.blocked_cadence, $s.failed, $s.cbb_verified, $viaSum, $fpSum))
     [void]$md.Add('- **Elapsed**: ' + $Report.elapsed_sec + ' s')
     [void]$md.Add('')
     [void]$md.Add('| # | Group | Project ID | Format | Status | Board (SCH/PCB) | CBB | DRC (SCH/PCB) | Note |')
@@ -995,6 +1491,15 @@ function Write-ReportFiles {
             $bp = if ($r.reimport_board.hasPcb) { 'PCB&#10003;' } else { 'PCB&#10007;' }
             $boardBadge = '<span class="pill">' + $bs + ' ' + $bp + '</span>'
         }
+        $repairBadge = ''
+        if ($r.PSObject.Properties['repairs'] -and $r.repairs) {
+            if ($r.repairs.PSObject.Properties['via_rule_synced'] -and $r.repairs.via_rule_synced) {
+                $repairBadge += '<span class="pill pill-cbb">Via rule synced</span>'
+            }
+            if ($r.repairs.PSObject.Properties['footprints_linked'] -and $r.repairs.footprints_linked -gt 0) {
+                $repairBadge += ('<span class="pill pill-cbb">FP linked {0}/{1}</span>' -f $r.repairs.footprints_linked, $r.repairs.footprints_total)
+            }
+        }
         $drcBadge = ''
         if ($r.PSObject.Properties['drc'] -and $r.drc) {
             if ($r.drc.PSObject.Properties['sch'] -and $r.drc.sch -and $r.drc.sch.ok) {
@@ -1016,7 +1521,7 @@ function Write-ReportFiles {
 
         [void]$cardsHtml.AppendLine('<div class="card" data-status="' + $r.status + '" data-q="' + ($r.short_id + ' ' + $r.category + ' ' + $r.eda_format).ToLowerInvariant() + '">')
         [void]$cardsHtml.AppendLine('  <div class="card-head"><div><span class="cat">' + $catEsc + '</span><h3>' + $idEsc + '</h3></div><span class="badge ' + $badgeClass + '">' + $r.status + '</span></div>')
-        [void]$cardsHtml.AppendLine('  <div class="meta"><span class="pill">' + $fmtEsc + '</span>' + $boardBadge + $cbbBadge + $drcBadge + '</div>')
+        [void]$cardsHtml.AppendLine('  <div class="meta"><span class="pill">' + $fmtEsc + '</span>' + $boardBadge + $cbbBadge + $repairBadge + $drcBadge + '</div>')
         if ($noteEsc) {
             [void]$cardsHtml.AppendLine('  <p class="note">' + $noteEsc + '</p>')
         }
@@ -1212,18 +1717,34 @@ if ($CbbOnly) {
             status         = 'FAILED'
             cbb_verified   = $false
             reimport_board = $null
+            repairs        = $null
             drc            = $null
             note           = ''
             previews       = @()
             outputs        = @{}
         }
         try {
-            $pm = Process-Epro2Archive -SourceEpro2 $ef.FullName -NormalOutPath $null -CbbOutPath $dstPath
+            $pm = Process-Epro2Archive -SourceEpro2 $ef.FullName -NormalOutPath $null -CbbOutPath $dstPath -SyncViaRules (-not $NoSyncViaRules) -LinkFootprints (-not $NoLinkFootprints)
             $rec.status = 'SUCCESS'
             $rec.cbb_verified = [bool]$pm.PatchedCbb
-            $rec.note = ('patched cbb_project=true; boardBound={0}' -f $pm.BoundCount)
+            $rec.repairs = [PSCustomObject]@{
+                board_bound       = $pm.BoundCount
+                via_rule_synced   = $pm.ViaRuleSynced
+                via_rule_summary  = $pm.ViaRuleSummary
+                footprints_linked = $pm.FootprintsLinked
+                footprints_total  = $pm.FootprintsTotal
+                devices_cloned    = $pm.DevicesCloned
+            }
+            $nParts = @(('cbb_project=true; boardBound={0}' -f $pm.BoundCount))
+            if ($pm.ViaRuleSynced) { $nParts += ('viaRule: ' + $pm.ViaRuleSummary) }
+            if ($pm.FootprintsLinked -gt 0) {
+                $fpNote = ('fpLinked: {0}/{1}' -f $pm.FootprintsLinked, $pm.FootprintsTotal)
+                if ($pm.DevicesCloned -gt 0) { $fpNote += (' ({0} cloned)' -f $pm.DevicesCloned) }
+                $nParts += $fpNote
+            }
+            $rec.note = ($nParts -join '; ')
             $rec.outputs = @{ cbb_epro2 = (To-ForwardSlash $dstPath) }
-            Write-Host ("[CBB] {0}/{1} -> {2}" -f $catName, $cleanBase, $dstPath)
+            Write-Host ("[CBB] {0}/{1} -> {2} ({3})" -f $catName, $cleanBase, $dstPath, $rec.note)
         } catch {
             $rec.note = $_.Exception.Message
             Write-Host ("[CBB] FAILED {0}: {1}" -f $ef.Name, $rec.note)
@@ -1231,13 +1752,18 @@ if ($CbbOnly) {
         [void]$cbbResults.Add($rec)
     }
     $sw.Stop()
+    $cbbViaCnt = @($cbbResults | Where-Object { $_.repairs -and $_.repairs.via_rule_synced -eq $true }).Count
+    $cbbFpSum = 0
+    foreach ($cr in $cbbResults) { if ($cr.repairs -and $cr.repairs.footprints_linked) { $cbbFpSum += [int]$cr.repairs.footprints_linked } }
     $sumCbb = [PSCustomObject]@{
-        total           = $cbbResults.Count
-        success_full    = @($cbbResults | Where-Object { $_.status -eq 'SUCCESS' }).Count
-        partial         = 0
-        blocked_cadence = 0
-        failed          = @($cbbResults | Where-Object { $_.status -eq 'FAILED' }).Count
-        cbb_verified    = @($cbbResults | Where-Object { $_.cbb_verified -eq $true }).Count
+        total             = $cbbResults.Count
+        success_full      = @($cbbResults | Where-Object { $_.status -eq 'SUCCESS' }).Count
+        partial           = 0
+        blocked_cadence   = 0
+        failed            = @($cbbResults | Where-Object { $_.status -eq 'FAILED' }).Count
+        cbb_verified      = @($cbbResults | Where-Object { $_.cbb_verified -eq $true }).Count
+        via_rules_synced  = $cbbViaCnt
+        footprints_linked = $cbbFpSum
     }
     $repCbb = [PSCustomObject]@{
         generated_at        = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
@@ -1373,6 +1899,7 @@ try {
             status         = 'FAILED'
             cbb_verified   = $false
             reimport_board = $null
+            repairs        = $null
             drc            = $null
             note           = ''
             previews       = @()
@@ -1494,17 +2021,25 @@ try {
                 throw "Import/export failed: $lastErr"
             }
 
-            # Copy .eprj3 folder and repair PCB -> Board binding
+            # Copy .eprj3 folder and repair PCB -> Board binding (+ AD default via rule if enabled)
             $createdDirs = @(Get-ChildItem -LiteralPath $pEprj3Parent -Directory -ErrorAction SilentlyContinue)
             if ($createdDirs.Count -eq 0) {
                 throw "No .eprj3 directory generated in $pEprj3Parent"
             }
             Copy-DirSafe -SourceDir $createdDirs[0].FullName -DestDir $outEprj3Dir
-            [void](Repair-Eprj3BoardBinding -Eprj3Dir $outEprj3Dir)
+            [void](Repair-Eprj3BoardBinding -Eprj3Dir $outEprj3Dir -SyncViaRules (-not $NoSyncViaRules))
 
-            # Fix Board binding in normal .epro2 and optionally generate CBB .epro2
+            # Fix Board binding, AD default via rules, and SCH->PCB footprint links in normal .epro2 (+ optional CBB .epro2)
             $cbbTarget = if ($Cbb) { $outCbb } else { $null }
-            [void](Process-Epro2Archive -SourceEpro2 $outEpro2 -NormalOutPath $outEpro2 -CbbOutPath $cbbTarget)
+            $pm = Process-Epro2Archive -SourceEpro2 $outEpro2 -NormalOutPath $outEpro2 -CbbOutPath $cbbTarget -SyncViaRules (-not $NoSyncViaRules) -LinkFootprints (-not $NoLinkFootprints)
+            $rec.repairs = [PSCustomObject]@{
+                board_bound       = $pm.BoundCount
+                via_rule_synced   = $pm.ViaRuleSynced
+                via_rule_summary  = $pm.ViaRuleSummary
+                footprints_linked = $pm.FootprintsLinked
+                footprints_total  = $pm.FootprintsTotal
+                devices_cloned    = $pm.DevicesCloned
+            }
 
             # Verify exported archive in client
             $verifySource = if ($Cbb) { $outCbb } else { $outEpro2 }
@@ -1535,6 +2070,17 @@ try {
                 }
                 if ($val.PSObject.Properties['drc'] -and $val.drc) {
                     $rec.drc = $val.drc
+                }
+                # Sync repaired re-imported .eprj3 (contains native synced footprints + via rules + board binding)
+                if ($needReimp) {
+                    $reimpDirs = @(Get-ChildItem -LiteralPath $pReimpParent -Directory -ErrorAction SilentlyContinue)
+                    if ($reimpDirs.Count -gt 0) {
+                        $hasEprj3 = @(Get-ChildItem -LiteralPath $reimpDirs[0].FullName -Filter '*.eprj3' -File -ErrorAction SilentlyContinue).Count -gt 0
+                        if ($hasEprj3) {
+                            Copy-DirSafe -SourceDir $reimpDirs[0].FullName -DestDir $outEprj3Dir
+                            Reset-Eprj3CbbFlag -Eprj3Dir $outEprj3Dir
+                        }
+                    }
                 }
             }
 
@@ -1570,6 +2116,12 @@ try {
             $notes = @()
             if ($proj.ShortId -ne $proj.Id) { $notes += ("short id from " + $proj.Id) }
             if ($proj.Warnings -contains 'LEGACY_SCH_UPGRADED_TO_SCHDOC') { $notes += 'legacy .Sch staged as .SchDoc' }
+            if ($rec.repairs -and $rec.repairs.via_rule_synced) { $notes += ('viaRule: ' + $rec.repairs.via_rule_summary) }
+            if ($rec.repairs -and $rec.repairs.footprints_linked -gt 0) {
+                $fpN = ('fpLinked: {0}/{1}' -f $rec.repairs.footprints_linked, $rec.repairs.footprints_total)
+                if ($rec.repairs.devices_cloned -gt 0) { $fpN += (' ({0} cloned)' -f $rec.repairs.devices_cloned) }
+                $notes += $fpN
+            }
             if ($proj.Warnings -contains 'MISSING_PCB') {
                 $rec.status = 'PARTIAL_SCH_ONLY'
                 $notes += 'source archive missing PCB file'
@@ -1585,6 +2137,13 @@ try {
                 epro2     = (To-ForwardSlash $outEpro2)
                 cbb_epro2 = if ($Cbb) { (To-ForwardSlash $outCbb) } else { $null }
             }
+            $repLog = ''
+            if ($rec.repairs) {
+                $rp = @()
+                if ($rec.repairs.via_rule_synced) { $rp += 'viaRule=synced' }
+                if ($rec.repairs.footprints_linked -gt 0) { $rp += ('fp={0}/{1}' -f $rec.repairs.footprints_linked, $rec.repairs.footprints_total) }
+                if ($rp.Count -gt 0) { $repLog = ' | ' + ($rp -join ', ') }
+            }
             $drcLog = ''
             if ($rec.drc) {
                 $dp = @()
@@ -1596,7 +2155,7 @@ try {
                 }
                 if ($dp.Count -gt 0) { $drcLog = ' | drc=(' + ($dp -join ', ') + ')' }
             }
-            Write-Host ("  -> {0} | cbbVerified={1} | previews={2}{3}" -f $rec.status, $rec.cbb_verified, @($rec.previews).Count, $drcLog)
+            Write-Host ("  -> {0} | cbbVerified={1} | previews={2}{3}{4}" -f $rec.status, $rec.cbb_verified, @($rec.previews).Count, $repLog, $drcLog)
         } catch {
             $rec.status = 'FAILED'
             $rec.note = $_.Exception.Message
@@ -1613,13 +2172,22 @@ try {
 }
 
 $sw.Stop()
+$viaSyncedCnt = @($results | Where-Object { $_.PSObject.Properties['repairs'] -and $_.repairs -and $_.repairs.via_rule_synced -eq $true }).Count
+$fpLinkedTotal = 0
+foreach ($rr in $results) {
+    if ($rr.PSObject.Properties['repairs'] -and $rr.repairs -and $rr.repairs.footprints_linked) {
+        $fpLinkedTotal += [int]$rr.repairs.footprints_linked
+    }
+}
 $summary = [PSCustomObject]@{
-    total           = $results.Count
-    success_full    = @($results | Where-Object { $_.status -eq 'SUCCESS' }).Count
-    partial         = @($results | Where-Object { $_.status -like 'PARTIAL*' }).Count
-    blocked_cadence = @($results | Where-Object { $_.status -eq 'BLOCKED_CADENCE_BINARY' }).Count
-    failed          = @($results | Where-Object { $_.status -eq 'FAILED' }).Count
-    cbb_verified    = @($results | Where-Object { $_.cbb_verified -eq $true }).Count
+    total             = $results.Count
+    success_full      = @($results | Where-Object { $_.status -eq 'SUCCESS' }).Count
+    partial           = @($results | Where-Object { $_.status -like 'PARTIAL*' }).Count
+    blocked_cadence   = @($results | Where-Object { $_.status -eq 'BLOCKED_CADENCE_BINARY' }).Count
+    failed            = @($results | Where-Object { $_.status -eq 'FAILED' }).Count
+    cbb_verified      = @($results | Where-Object { $_.cbb_verified -eq $true }).Count
+    via_rules_synced  = $viaSyncedCnt
+    footprints_linked = $fpLinkedTotal
 }
 
 $report = [PSCustomObject]@{

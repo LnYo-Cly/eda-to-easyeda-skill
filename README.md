@@ -6,7 +6,7 @@
 [![Platform: Windows | macOS | Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#requirements)
 [![Dependencies: Zero Python / Zero Node](https://img.shields.io/badge/Runtime-Zero%20Python%20%7C%20Zero%20Node-brightgreen.svg)](#requirements)
 
-An AI Agent Skill and zero-dependency batch conversion pipeline that converts external EDA schematics & PCBs (**Altium Designer, Protel, KiCad, EAGLE, PADS, LTspice, OrCAD/Allegro ASCII**) into **EasyEDA Pro / JLCEDA Pro** projects (`.eprj3`, `.epro2`) and **CBB reuse modules** (`cbb_project: true`), complete with automated Board-binding repair, optional DRC auditing, and an offline HTML review dashboard.
+An AI Agent Skill and zero-dependency batch conversion pipeline that converts external EDA schematics & PCBs (**Altium Designer, Protel, KiCad, EAGLE, PADS, LTspice, OrCAD/Allegro ASCII**) into **EasyEDA Pro / JLCEDA Pro** projects (`.eprj3`, `.epro2`) and **CBB reuse modules** (`cbb_project: true`), complete with automated Board-binding repair, SCH↔PCB footprint linking, untouched Altium default via-rule sync, optional DRC auditing, and an offline HTML review dashboard.
 
 ---
 
@@ -75,9 +75,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
   -OutputDir "C:\path\to\out" `
   -Cbb -RunDrc -Resume
 
-# 3. Direct .epro2 -> CBB .epro2 batch patcher (no client launch required)
+# 3. Direct .epro2 -> CBB .epro2 batch patcher (no client launch; also syncs AD default via rules & SCH-PCB footprints)
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
   -CbbOnly -InputPath "C:\path\to\existing_epro2_dir" -OutputDir "C:\path\to\out"
+
+# Optional opt-out flags for automatic repairs: -NoSyncViaRules -NoLinkFootprints
 ```
 
 **macOS / Linux (Bash 3.2+):**
@@ -92,9 +94,11 @@ bash ./scripts/convert.sh \
   --output "/path/to/out" \
   --cbb --drc --resume
 
-# 3. Direct .epro2 -> CBB .epro2 batch patcher (no client launch required)
+# 3. Direct .epro2 -> CBB .epro2 batch patcher (no client launch; also syncs AD default via rules & SCH-PCB footprints)
 bash ./scripts/convert.sh \
   --cbb-only --input "/path/to/existing_epro2_dir" --output "/path/to/out"
+
+# Optional opt-out flags for automatic repairs: --no-sync-via-rules --no-link-footprints
 ```
 
 ---
@@ -119,7 +123,7 @@ bash ./scripts/convert.sh \
 
 Driving raw EDA CLI commands from scratch with an LLM on a batch of 20+ boards wastes tokens and repeatedly hits subtle pitfalls. This skill follows **Deterministic Spine + AI at the Edges**:
 
-- **Zero-token deterministic scripts** handle recursive extraction, format/magic-byte detection, client read-whitelist staging, Windows 260-char `MAX_PATH` protection, paired Schematic↔PCB Board binding repair, `project2.json` CBB patching (`cbb_project: true`), client-side re-import verification, optional SCH/PCB DRC checks, and HTML dashboard generation.
+- **Zero-token deterministic scripts** handle recursive extraction, format/magic-byte detection, client read-whitelist staging, Windows 260-char `MAX_PATH` protection, paired Schematic↔PCB Board binding repair, automatic **SCH↔PCB footprint linking** (eliminating `MISSFOOTPRINT` errors after sequential import, with deterministic cloning for shared symbols), surgical **Altium factory-default `RoutingVias` (`50/28 mil`) rule sync** (eliminating false via DRC floods without touching physical vias or relaxing safety clearances), `project2.json` CBB patching (`cbb_project: true`), client-side re-import verification, optional SCH/PCB DRC checks, and HTML dashboard generation.
 - **Your AI Agent** handles intent confirmation, exception diagnosis (missing PCBs, Cadence binaries, DRC findings), and optional hardware follow-up tasks.
 
 ---
