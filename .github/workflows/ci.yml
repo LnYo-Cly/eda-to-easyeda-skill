@@ -1,0 +1,206 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  linux-bash-and-js:
+    name: Linux (Bash + JS + Offline Repair Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify LF line endings on Unix scripts & JS
+        run: |
+          python3 - <<'PY'
+          for p in ("scripts/convert.sh", "scripts/convert_one.js"):
+              data = open(p, "rb").read()
+              assert b"\r\n" not in data, f"{p} contains CRLF line endings!"
+              assert len(data) > 5000, f"{p} unexpectedly small ({len(data)} bytes)"
+              print(f"OK LF: {p} ({len(data)} bytes)")
+          PY
+
+      - name: Bash syntax & JS syntax checks
+        run: |
+          bash -n scripts/convert.sh
+          bash scripts/convert.sh --help | grep -q -- "--pack"
+          node -e "const fs=require('fs'); new Function('async function _run(){\n'+fs.readFileSync('scripts/convert_one.js','utf8')+'\n}'); console.log('convert_one.js syntax OK')"
+
+      - name: Run synthetic multi-sheet offline repair tests (Python3 & Node paths)
+        run: |
+          python3 - <<'PY'
+          import json, os, shutil, subprocess, tempfile, zipfile
+
+          def make_fixture(path):
+              os.makedirs(os.path.dirname(path), exist_ok=True)
+              epru = "\n".join([
+                  '{"type":"DOCHEAD","ticket":1}||{"docType":"FOOTPRINT","uuid":"fp11111111111111"}|',
+                  '{"type":"META","ticket":1,"id":"META"}||{"title":"R0603"}|',
+                  '{"type":"DOCHEAD","ticket":2}||{"docType":"FOOTPRINT","uuid":"fp22222222222222"}|',
+                  '{"type":"META","ticket":2,"id":"META"}||{"title":"R0805"}|',
+                  '{"type":"DOCHEAD","ticket":3}||{"docType":"DEVICE","uuid":"sdev000000000001"}|',
+                  '{"type":"META","ticket":3,"id":"META"}||{"title":"Res","attributes":{"Symbol":"sym1","Footprint":""}}|',
+                  '{"type":"DOCHEAD","ticket":4}||{"docType":"DEVICE","uuid":"pdev000000000001"}|',
+                  '{"type":"META","ticket":4,"id":"META"}||{"title":"R0603","attributes":{"Footprint":"fp11111111111111"}}|',
+                  '{"type":"DOCHEAD","ticket":5}||{"docType":"DEVICE","uuid":"pdev000000000002"}|',
+                  '{"type":"META","ticket":5,"id":"META"}||{"title":"R0805","attributes":{"Footprint":"fp22222222222222"}}|',
+                  '{"type":"DOCHEAD","ticket":6}||{"docType":"BOARD","uuid":"brd0000000000001"}|',
+                  '{"type":"META","ticket":6,"id":"META"}||{"title":"Fixture"}|',
+                  '{"type":"DOCHEAD","ticket":7}||{"docType":"SCH_PAGE","uuid":"pg00000000000001"}|',
+                  '{"type":"COMPONENT","ticket":1,"id":"ie0"}||{"attrs":{}}|',
+                  '{"type":"ATTR","ticket":2,"id":"ie1"}||{"parentId":"ie0","key":"Designator","value":"R1"}|',
+                  '{"type":"ATTR","ticket":3,"id":"ie2"}||{"parentId":"ie0","key":"Unique ID","value":"uid_r1"}|',
+                  '{"type":"ATTR","ticket":4,"id":"ie3"}||{"parentId":"ie0","key":"Device","value":"sdev000000000001"}|',
+                  '{"type":"DOCHEAD","ticket":8}||{"docType":"SCH_PAGE","uuid":"pg00000000000002"}|',
+                  '{"type":"COMPONENT","ticket":1,"id":"ie0"}||{"attrs":{}}|',
+                  '{"type":"ATTR","ticket":2,"id":"ie1"}||{"parentId":"ie0","key":"Designator","value":"R2"}|',
+                  '{"type":"ATTR","ticket":3,"id":"ie2"}||{"parentId":"ie0","key":"Unique ID","value":"uid_r2"}|',
+                  '{"type":"ATTR","ticket":4,"id":"ie3"}||{"parentId":"ie0","key":"Device","value":"sdev000000000001"}|',
+                  '{"type":"DOCHEAD","ticket":9}||{"docType":"PCB","uuid":"pcb0000000000001"}|',
+                  '{"type":"META","ticket":9,"id":"META"}||{"title":"Fixture","board":""}|',
+                  '{"type":"RULE","ticket":10,"id":"[\\"RULE\\",\\"RADIUS\\",\\"RoutingVias\\"]"}||{"ruleState":"DEFAULT","ruleContext":{"unit":"mm","minRadius":25,"defRadius":25,"maxRadius":25,"minInner":14,"defInner":14,"maxInner":14}}|',
+                  '{"type":"VIA","ticket":11,"id":"v1"}||{"viaDiameter":18,"holeDiameter":8}|',
+                  '{"type":"VIA","ticket":12,"id":"v2"}||{"viaDiameter":18,"holeDiameter":8}|',
+                  '{"type":"VIA","ticket":13,"id":"v3"}||{"viaDiameter":14,"holeDiameter":6}|',
+                  '{"type":"COMPONENT","ticket":14,"id":"ie0"}||{"attrs":{"Designator":"R1","Unique ID":"uid_r1","Device":"pdev000000000001"}}|',
+                  '{"type":"COMPONENT","ticket":15,"id":"ie1"}||{"attrs":{"Designator":"R2","Unique ID":"uid_r2","Device":"pdev000000000002"}}|',
+              ])
+              with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
+                  z.writestr("project2.json", json.dumps({"title": "Fixture", "cbb_project": False}))
+                  z.writestr("Fixture.epru", epru)
+
+          work = tempfile.mkdtemp()
+          try:
+              in_dir = os.path.join(work, "in")
+              make_fixture(os.path.join(in_dir, "groupA", "Fixture.epro2"))
+
+              # 1. Default (Python3 path) with --pack
+              out_py = os.path.join(work, "out_py")
+              subprocess.run(["bash", "scripts/convert.sh", "--cbb-only", "--pack", "--input", in_dir, "--output", out_py], check=True)
+              rep = json.load(open(os.path.join(out_py, "conversion_report.json")))
+              assert rep["summary"]["cbb_verified"] == 1
+              assert rep["summary"]["via_rules_synced"] == 1
+              assert rep["summary"]["footprints_linked"] == 2
+              r0 = rep["results"][0]
+              assert r0["category"] == "groupA"
+              assert r0["repairs"]["board_bound"] == 1
+              assert r0["repairs"]["devices_cloned"] == 1
+              assert os.path.isfile(os.path.join(out_py, "deliverable.zip"))
+              with zipfile.ZipFile(os.path.join(out_py, "deliverable.zip")) as dz:
+                  names = dz.namelist()
+                  assert "dashboard.html" in names and "REPORT.md" in names
+                  assert any("groupA/Fixture_CBB.epro2" in n for n in names)
+
+              # 2. Opt-out flags
+              out_opt = os.path.join(work, "out_opt")
+              subprocess.run(["bash", "scripts/convert.sh", "--cbb-only", "--no-sync-via-rules", "--no-link-footprints", "--input", in_dir, "--output", out_opt], check=True)
+              rep_opt = json.load(open(os.path.join(out_opt, "conversion_report.json")))
+              assert rep_opt["summary"]["via_rules_synced"] == 0
+              assert rep_opt["summary"]["footprints_linked"] == 0
+
+              # 3. Node fallback path (hide python3 from PATH)
+              fake_bin = os.path.join(work, "bin_node_only")
+              os.makedirs(fake_bin)
+              for tool in ("bash", "sh", "node", "zip", "unzip", "find", "sort", "head", "sed", "grep", "tr", "mktemp", "dirname", "basename", "rm", "mv", "cp", "mkdir", "cat", "date", "uname", "wc", "cut", "awk", "od"):
+                  p = shutil.which(tool)
+                  if p:
+                      os.symlink(p, os.path.join(fake_bin, tool))
+              out_node = os.path.join(work, "out_node")
+              env = dict(os.environ, PATH=fake_bin)
+              subprocess.run(["bash", "scripts/convert.sh", "--cbb-only", "--pack", "--input", in_dir, "--output", out_node], check=True, env=env)
+              rep_n = json.load(open(os.path.join(out_node, "conversion_report.json")))
+              assert rep_n["summary"]["via_rules_synced"] == 1
+              assert rep_n["summary"]["footprints_linked"] == 2
+              assert rep_n["results"][0]["repairs"]["devices_cloned"] == 1
+              dash = open(os.path.join(out_node, "dashboard.html")).read()
+              assert "Via rule synced" in dash and "FP linked 2/2" in dash
+              print("ALL LINUX BASH TESTS (Python3 + Node + Opt-out + Pack) PASSED!")
+          finally:
+              shutil.rmtree(work, ignore_errors=True)
+          PY
+
+  windows-powershell:
+    name: Windows (PowerShell 5.1 & PowerShell 7 Tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: PowerShell 5.1 & 7 AST syntax check
+        shell: pwsh
+        run: |
+          foreach ($exe in @('powershell', 'pwsh')) {
+            & $exe -NoProfile -Command '
+              $errors = $null
+              [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path "scripts\convert.ps1"), [ref]$null, [ref]$errors)
+              if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }
+              Write-Host ("AST OK on PS " + $PSVersionTable.PSVersion.ToString())
+            '
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Run synthetic multi-sheet offline repair tests on PS 5.1 & PS 7
+        shell: pwsh
+        run: |
+          $work = Join-Path $env:RUNNER_TEMP "e2e_ci"
+          $inDir = Join-Path $work "in\groupA"
+          New-Item -ItemType Directory -Force -Path $inDir | Out-Null
+          $fixPath = Join-Path $inDir "Fixture.epro2"
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $epru = @(
+            '{"type":"DOCHEAD","ticket":1}||{"docType":"FOOTPRINT","uuid":"fp11111111111111"}|',
+            '{"type":"META","ticket":1,"id":"META"}||{"title":"R0603"}|',
+            '{"type":"DOCHEAD","ticket":2}||{"docType":"FOOTPRINT","uuid":"fp22222222222222"}|',
+            '{"type":"META","ticket":2,"id":"META"}||{"title":"R0805"}|',
+            '{"type":"DOCHEAD","ticket":3}||{"docType":"DEVICE","uuid":"sdev000000000001"}|',
+            '{"type":"META","ticket":3,"id":"META"}||{"title":"Res","attributes":{"Symbol":"sym1","Footprint":""}}|',
+            '{"type":"DOCHEAD","ticket":4}||{"docType":"DEVICE","uuid":"pdev000000000001"}|',
+            '{"type":"META","ticket":4,"id":"META"}||{"title":"R0603","attributes":{"Footprint":"fp11111111111111"}}|',
+            '{"type":"DOCHEAD","ticket":5}||{"docType":"DEVICE","uuid":"pdev000000000002"}|',
+            '{"type":"META","ticket":5,"id":"META"}||{"title":"R0805","attributes":{"Footprint":"fp22222222222222"}}|',
+            '{"type":"DOCHEAD","ticket":6}||{"docType":"BOARD","uuid":"brd0000000000001"}|',
+            '{"type":"META","ticket":6,"id":"META"}||{"title":"Fixture"}|',
+            '{"type":"DOCHEAD","ticket":7}||{"docType":"SCH_PAGE","uuid":"pg00000000000001"}|',
+            '{"type":"COMPONENT","ticket":1,"id":"ie0"}||{"attrs":{}}|',
+            '{"type":"ATTR","ticket":2,"id":"ie1"}||{"parentId":"ie0","key":"Designator","value":"R1"}|',
+            '{"type":"ATTR","ticket":3,"id":"ie2"}||{"parentId":"ie0","key":"Unique ID","value":"uid_r1"}|',
+            '{"type":"ATTR","ticket":4,"id":"ie3"}||{"parentId":"ie0","key":"Device","value":"sdev000000000001"}|',
+            '{"type":"DOCHEAD","ticket":8}||{"docType":"SCH_PAGE","uuid":"pg00000000000002"}|',
+            '{"type":"COMPONENT","ticket":1,"id":"ie0"}||{"attrs":{}}|',
+            '{"type":"ATTR","ticket":2,"id":"ie1"}||{"parentId":"ie0","key":"Designator","value":"R2"}|',
+            '{"type":"ATTR","ticket":3,"id":"ie2"}||{"parentId":"ie0","key":"Unique ID","value":"uid_r2"}|',
+            '{"type":"ATTR","ticket":4,"id":"ie3"}||{"parentId":"ie0","key":"Device","value":"sdev000000000001"}|',
+            '{"type":"DOCHEAD","ticket":9}||{"docType":"PCB","uuid":"pcb0000000000001"}|',
+            '{"type":"META","ticket":9,"id":"META"}||{"title":"Fixture","board":""}|',
+            '{"type":"RULE","ticket":10,"id":"[\"RULE\",\"RADIUS\",\"RoutingVias\"]"}||{"ruleState":"DEFAULT","ruleContext":{"unit":"mm","minRadius":25,"defRadius":25,"maxRadius":25,"minInner":14,"defInner":14,"maxInner":14}}|',
+            '{"type":"VIA","ticket":11,"id":"v1"}||{"viaDiameter":18,"holeDiameter":8}|',
+            '{"type":"VIA","ticket":12,"id":"v2"}||{"viaDiameter":18,"holeDiameter":8}|',
+            '{"type":"VIA","ticket":13,"id":"v3"}||{"viaDiameter":14,"holeDiameter":6}|',
+            '{"type":"COMPONENT","ticket":14,"id":"ie0"}||{"attrs":{"Designator":"R1","Unique ID":"uid_r1","Device":"pdev000000000001"}}|',
+            '{"type":"COMPONENT","ticket":15,"id":"ie1"}||{"attrs":{"Designator":"R2","Unique ID":"uid_r2","Device":"pdev000000000002"}}|'
+          ) -join "`n"
+          $fs = [System.IO.File]::Create($fixPath)
+          $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+          $u8 = New-Object System.Text.UTF8Encoding($false)
+          foreach ($kv in @(@("project2.json", '{"title":"Fixture","cbb_project":false}'), @("Fixture.epru", $epru))) {
+            $e = $za.CreateEntry($kv[0]); $s = $e.Open(); $b = $u8.GetBytes($kv[1]); $s.Write($b, 0, $b.Length); $s.Dispose()
+          }
+          $za.Dispose(); $fs.Dispose()
+
+          foreach ($exe in @('powershell', 'pwsh')) {
+            $outDir = Join-Path $work ("out_" + $exe)
+            & $exe -NoProfile -ExecutionPolicy Bypass -File scripts\convert.ps1 -CbbOnly -Pack -InputPath (Join-Path $work "in") -OutputDir $outDir
+            if ($LASTEXITCODE -ne 0) { throw "convert.ps1 failed on $exe" }
+            $rep = Get-Content (Join-Path $outDir "conversion_report.json") -Raw | ConvertFrom-Json
+            if ($rep.summary.cbb_verified -ne 1 -or $rep.summary.via_rules_synced -ne 1 -or $rep.summary.footprints_linked -ne 2) {
+              throw "Unexpected summary on ${exe}: $($rep.summary | ConvertTo-Json -Compress)"
+            }
+            if ($rep.results[0].category -ne "groupA" -or $rep.results[0].repairs.board_bound -ne 1 -or $rep.results[0].repairs.devices_cloned -ne 1) {
+              throw "Unexpected repair stats on ${exe}"
+            }
+            if (-not (Test-Path (Join-Path $outDir "deliverable.zip"))) { throw "deliverable.zip missing on $exe" }
+            Write-Host "PASS: $exe offline multi-sheet + via-rule + footprint + pack!"
+          }

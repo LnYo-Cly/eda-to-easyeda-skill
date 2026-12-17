@@ -26,6 +26,7 @@ RESUME_MODE="false"
 RUN_DRC="false"
 SYNC_VIA_RULES="true"
 LINK_FOOTPRINTS="true"
+PACK_MODE="false"
 EDITION="auto"
 OVERRIDE_EXE=""
 VIEWER_DIR=""
@@ -50,6 +51,7 @@ Options:
   --drc                     Run Schematic & PCB DRC audit on verified projects
   --no-sync-via-rules       Disable automatic sync of untouched AD default 50/28 mil RoutingVias rule
   --no-link-footprints      Disable automatic SCH-to-PCB footprint linking for empty SCH devices
+  --pack                    Bundle deliverable.zip (dashboard, reports, CBB/epro2, previews)
   --edition <name>          auto | lceda-pro | easyeda-pro (default: auto)
   --executable <path>       Override auto-detected EasyEDA Pro / JLCEDA Pro binary
   --viewer-dir <dir>        Optional local easyeda-viewer directory for headless PNG previews
@@ -71,6 +73,7 @@ while [ $# -gt 0 ]; do
     --drc) RUN_DRC="true"; shift ;;
     --no-sync-via-rules) SYNC_VIA_RULES="false"; shift ;;
     --no-link-footprints) LINK_FOOTPRINTS="false"; shift ;;
+    --pack) PACK_MODE="true"; shift ;;
     --edition) EDITION="${2:-auto}"; shift 2 ;;
     --executable) OVERRIDE_EXE="${2:-}"; shift 2 ;;
     --viewer-dir) VIEWER_DIR="${2:-}"; shift 2 ;;
@@ -562,6 +565,10 @@ pcb_comps = {}
 sch_devs_empty = {}
 sch_comps = {}
 pcb_meta_bind = []
+board_uuids = []
+sch_uuids = []
+sch_page_metas = []
+pcb_doc_count = 0
 vias = []
 via_rule_idx = -1
 
@@ -575,14 +582,25 @@ for i, line in enumerate(lines):
             dt = b.get('docType') or ''
             du = b.get('uuid') or ''
             cur_doc = (dt, du, i)
-            if dt == 'BOARD' and not board_uuid and du:
-                board_uuid = du
+            if dt == 'BOARD' and du:
+                if not board_uuid:
+                    board_uuid = du
+                if du not in board_uuids:
+                    board_uuids.append(du)
+            elif dt == 'SCH' and du:
+                if du not in sch_uuids:
+                    sch_uuids.append(du)
+            elif dt == 'PCB':
+                pcb_doc_count += 1
         except Exception:
             cur_doc = None
         continue
     if not cur_doc:
         continue
     dt, du, dhi = cur_doc
+    if dt == 'SCH_PAGE' and '"type":"META"' in hp:
+        sch_page_metas.append(i)
+        continue
     if dt == 'PCB' and '"type":"META"' in hp and '"board":""' in line:
         pcb_meta_bind.append(i)
         continue
@@ -622,18 +640,18 @@ for i, line in enumerate(lines):
                 cid = h.get('id')
                 attrs = b.get('attrs') or {}
                 if cid:
-                    pcb_comps[cid] = {'des': attrs.get('Designator'), 'uid': attrs.get('Unique ID'), 'dev': attrs.get('Device')}
+                    pcb_comps[(du, cid)] = {'des': attrs.get('Designator'), 'uid': attrs.get('Unique ID'), 'dev': attrs.get('Device')}
             except Exception:
                 pass
         elif '"type":"ATTR"' in hp and ('"Designator"' in line or '"Unique ID"' in line or '"Device"' in line):
             try:
                 b = json.loads(line.split('||', 1)[1].rstrip('|'))
-                pid = b.get('parentId')
-                if pid in pcb_comps:
+                pkey = (du, b.get('parentId'))
+                if pkey in pcb_comps:
                     k = b.get('key')
-                    if k == 'Designator': pcb_comps[pid]['des'] = b.get('value')
-                    elif k == 'Unique ID': pcb_comps[pid]['uid'] = b.get('value')
-                    elif k == 'Device': pcb_comps[pid]['dev'] = b.get('value')
+                    if k == 'Designator': pcb_comps[pkey]['des'] = b.get('value')
+                    elif k == 'Unique ID': pcb_comps[pkey]['uid'] = b.get('value')
+                    elif k == 'Device': pcb_comps[pkey]['dev'] = b.get('value')
             except Exception:
                 pass
     elif dt == 'SCH_PAGE':
@@ -645,20 +663,20 @@ for i, line in enumerate(lines):
                 cid = h.get('id')
                 attrs = b.get('attrs') or {}
                 if cid:
-                    sch_comps[cid] = {'des': attrs.get('Designator'), 'uid': attrs.get('Unique ID'), 'dev': attrs.get('Device'), 'dev_attr_idx': -1}
+                    sch_comps[(du, cid)] = {'des': attrs.get('Designator'), 'uid': attrs.get('Unique ID'), 'dev': attrs.get('Device'), 'dev_attr_idx': -1}
             except Exception:
                 pass
         elif '"type":"ATTR"' in hp and ('"Designator"' in line or '"Unique ID"' in line or '"Device"' in line):
             try:
                 b = json.loads(line.split('||', 1)[1].rstrip('|'))
-                pid = b.get('parentId')
-                if pid in sch_comps:
+                pkey = (du, b.get('parentId'))
+                if pkey in sch_comps:
                     k = b.get('key')
-                    if k == 'Designator': sch_comps[pid]['des'] = b.get('value')
-                    elif k == 'Unique ID': sch_comps[pid]['uid'] = b.get('value')
+                    if k == 'Designator': sch_comps[pkey]['des'] = b.get('value')
+                    elif k == 'Unique ID': sch_comps[pkey]['uid'] = b.get('value')
                     elif k == 'Device':
-                        sch_comps[pid]['dev'] = b.get('value')
-                        sch_comps[pid]['dev_attr_idx'] = i
+                        sch_comps[pkey]['dev'] = b.get('value')
+                        sch_comps[pkey]['dev_attr_idx'] = i
             except Exception:
                 pass
 
@@ -668,6 +686,25 @@ if board_uuid and pcb_meta_bind:
         lines[mi] = lines[mi].replace('"board":""', f'"board":"{board_uuid}"')
         bound_count += 1
         changed = True
+
+# Repair 1b: Consolidate multi-sheet SCH imports into one unified SCH (single-PCB projects)
+drop_doc_uuids = set()
+if pcb_doc_count <= 1 and len(sch_uuids) > 1:
+    primary_sch = sch_uuids[0]
+    drop_doc_uuids.update(sch_uuids[1:])
+    drop_doc_uuids.update(board_uuids[1:])
+    for page_order, pmi in enumerate(sch_page_metas, 1):
+        ph, pb = lines[pmi].split('||', 1)
+        ptail = '|' if pb.endswith('|') else ''
+        try:
+            pobj = json.loads(pb.rstrip('|'))
+            if pobj.get('schematic') in drop_doc_uuids:
+                pobj['schematic'] = primary_sch
+                pobj['zIndex'] = page_order
+                lines[pmi] = ph + '||' + json.dumps(pobj, ensure_ascii=False, separators=(',', ':')) + ptail
+                changed = True
+        except Exception:
+            pass
 
 # Repair 2: AD untouched factory default RoutingVias (50/28 mil locked)
 via_synced = False
@@ -785,6 +822,23 @@ if link_fp and pcb_comps and sch_devs_empty:
             lines.insert(ins_after + 1, m_l)
             lines.insert(ins_after + 1, dh_l)
 
+if drop_doc_uuids:
+    filtered = []
+    skipping = False
+    for fl in lines:
+        if len(fl) >= 15 and '"type":"DOCHEAD"' in fl[:90] and '||' in fl:
+            skipping = False
+            try:
+                db = json.loads(fl.split('||', 1)[1].rstrip('|'))
+                if db.get('docType') in ('BOARD', 'SCH') and db.get('uuid') in drop_doc_uuids:
+                    skipping = True
+            except Exception:
+                pass
+        if not skipping:
+            filtered.append(fl)
+    lines = filtered
+    changed = True
+
 if changed:
     open(epru_path, 'w', encoding='utf-8').write('\n'.join(lines))
 
@@ -811,8 +865,8 @@ const lines = fs.readFileSync(epruPath, 'utf8').split(/\r?\n/);
 let changed = false, boardUuid = null, boundCount = 0;
 let curDoc = null;
 const pcbDevFp = new Map(), pcbComps = new Map(), schDevsEmpty = new Map(), schComps = new Map();
-const pcbMetaBind = [], vias = [];
-let viaRuleIdx = -1;
+const pcbMetaBind = [], boardUuids = [], schUuids = [], schPageMetas = [], vias = [];
+let viaRuleIdx = -1, pcbDocCount = 0;
 
 for (let i = 0; i < lines.length; i++) {
   const line = lines[i];
@@ -823,12 +877,20 @@ for (let i = 0; i < lines.length; i++) {
     try {
       const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
       curDoc = [b.docType || '', b.uuid || '', i];
-      if (curDoc[0] === 'BOARD' && !boardUuid && curDoc[1]) boardUuid = curDoc[1];
+      if (curDoc[0] === 'BOARD' && curDoc[1]) {
+        if (!boardUuid) boardUuid = curDoc[1];
+        if (!boardUuids.includes(curDoc[1])) boardUuids.push(curDoc[1]);
+      } else if (curDoc[0] === 'SCH' && curDoc[1]) {
+        if (!schUuids.includes(curDoc[1])) schUuids.push(curDoc[1]);
+      } else if (curDoc[0] === 'PCB') {
+        pcbDocCount++;
+      }
     } catch { curDoc = null; }
     continue;
   }
   if (!curDoc) continue;
   const [dt, du, dhi] = curDoc;
+  if (dt === 'SCH_PAGE' && hp.includes('"type":"META"')) { schPageMetas.push(i); continue; }
   if (dt === 'PCB' && hp.includes('"type":"META"') && line.includes('"board":""')) { pcbMetaBind.push(i); continue; }
   if (dt === 'PCB' && syncVia) {
     if (hp.includes('"type":"VIA"')) {
@@ -855,12 +917,12 @@ for (let i = 0; i < lines.length; i++) {
         const h = JSON.parse(line.slice(0, sep));
         const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
         const a = b.attrs || {};
-        if (h.id) pcbComps.set(h.id, { des: a.Designator, uid: a['Unique ID'], dev: a.Device });
+        if (h.id) pcbComps.set(`${du}|${h.id}`, { des: a.Designator, uid: a['Unique ID'], dev: a.Device });
       } catch {}
     } else if (hp.includes('"type":"ATTR"') && (line.includes('"Designator"') || line.includes('"Unique ID"') || line.includes('"Device"'))) {
       try {
         const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
-        const c = pcbComps.get(b.parentId);
+        const c = pcbComps.get(`${du}|${b.parentId}`);
         if (c) {
           if (b.key === 'Designator') c.des = b.value;
           else if (b.key === 'Unique ID') c.uid = b.value;
@@ -874,12 +936,12 @@ for (let i = 0; i < lines.length; i++) {
         const h = JSON.parse(line.slice(0, sep));
         const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
         const a = b.attrs || {};
-        if (h.id) schComps.set(h.id, { des: a.Designator, uid: a['Unique ID'], dev: a.Device, devAttrIdx: -1 });
+        if (h.id) schComps.set(`${du}|${h.id}`, { des: a.Designator, uid: a['Unique ID'], dev: a.Device, devAttrIdx: -1 });
       } catch {}
     } else if (hp.includes('"type":"ATTR"') && (line.includes('"Designator"') || line.includes('"Unique ID"') || line.includes('"Device"'))) {
       try {
         const b = JSON.parse(line.slice(sep + 2).replace(/\|$/, ''));
-        const c = schComps.get(b.parentId);
+        const c = schComps.get(`${du}|${b.parentId}`);
         if (c) {
           if (b.key === 'Designator') c.des = b.value;
           else if (b.key === 'Unique ID') c.uid = b.value;
@@ -892,6 +954,28 @@ for (let i = 0; i < lines.length; i++) {
 
 if (boardUuid && pcbMetaBind.length > 0) {
   for (const mi of pcbMetaBind) { lines[mi] = lines[mi].replace('"board":""', `"board":"${boardUuid}"`); boundCount++; changed = true; }
+}
+
+const dropDocUuids = new Set();
+if (pcbDocCount <= 1 && schUuids.length > 1) {
+  const primarySch = schUuids[0];
+  for (let si = 1; si < schUuids.length; si++) dropDocUuids.add(schUuids[si]);
+  for (let bi = 1; bi < boardUuids.length; bi++) dropDocUuids.add(boardUuids[bi]);
+  let pageOrder = 0;
+  for (const pmi of schPageMetas) {
+    pageOrder++;
+    const pLine = lines[pmi], pSep = pLine.indexOf('||');
+    const ph = pLine.slice(0, pSep), pb = pLine.slice(pSep + 2);
+    const pTail = pb.endsWith('|') ? '|' : '';
+    try {
+      const pObj = JSON.parse(pb.replace(/\|$/, ''));
+      if (dropDocUuids.has(pObj.schematic)) {
+        pObj.schematic = primarySch; pObj.zIndex = pageOrder;
+        lines[pmi] = ph + '||' + JSON.stringify(pObj) + pTail;
+        changed = true;
+      }
+    } catch {}
+  }
 }
 
 let viaSynced = false, viaSummary = '';
@@ -1003,7 +1087,24 @@ if (linkFp && pcbComps.size > 0 && schDevsEmpty.size > 0) {
   }
 }
 
-if (changed) fs.writeFileSync(epruPath, lines.join('\n'));
+let outLines = lines;
+if (dropDocUuids.size > 0) {
+  outLines = [];
+  let skipping = false;
+  for (const fl of lines) {
+    if (fl.length >= 15 && fl.slice(0, 90).includes('"type":"DOCHEAD"') && fl.includes('||')) {
+      skipping = false;
+      try {
+        const db = JSON.parse(fl.slice(fl.indexOf('||') + 2).replace(/\|$/, ''));
+        if ((db.docType === 'BOARD' || db.docType === 'SCH') && dropDocUuids.has(db.uuid)) skipping = true;
+      } catch {}
+    }
+    if (!skipping) outLines.push(fl);
+  }
+  changed = true;
+}
+
+if (changed) fs.writeFileSync(epruPath, outLines.join('\n'));
 if (repOut) {
   fs.writeFileSync(repOut, JSON.stringify({
     board_bound: boundCount, via_rule_synced: viaSynced, via_rule_summary: viaSummary,
@@ -1120,7 +1221,9 @@ md = [
 for idx, r in enumerate(results, 1):
     rb = r.get('reimport_board')
     if rb:
-        btxt = f"SCH:{'Y' if rb.get('hasSchematic') else 'N'} / PCB:{'Y' if rb.get('hasPcb') else 'N'}"
+        sp = int(rb.get('schPages') or 0)
+        sf = (f"{sp}p" if sp > 1 else 'Y') if rb.get('hasSchematic') else 'N'
+        btxt = f"SCH:{sf} / PCB:{'Y' if rb.get('hasPcb') else 'N'}"
     elif r.get('status') == 'SUCCESS':
         btxt = 'Bound'
     else:
@@ -1137,6 +1240,28 @@ for idx, r in enumerate(results, 1):
     drc_txt = ' '.join(dparts) if dparts else '-'
     md.append(f"| {idx} | `{r.get('category','')}` | `{r.get('short_id','')}` | {r.get('eda_format','')} | {r.get('status','')} | {btxt} | {cbb_txt} | {drc_txt} | {r.get('note','')} |")
 
+drc_md = []
+for r in results:
+    drc = r.get('drc') or {}
+    segs = []
+    if (drc.get('sch') or {}).get('ok'):
+        tr = (drc['sch']['value'] or {}).get('topRules') or []
+        if tr:
+            segs.append('SCH: ' + ', '.join(f"{x.get('rule')} ({x.get('count')})" for x in tr))
+    if (drc.get('pcb') or {}).get('ok'):
+        pv = drc['pcb']['value'] or {}
+        tb = pv.get('topBreakdown') or []
+        if tb:
+            segs.append('PCB: ' + ', '.join(f"{x.get('category')} ({x.get('count')})" for x in tb))
+        else:
+            tg = [g for g in (pv.get('topGroups') or []) if (g.get('count') or 0) > 0]
+            if tg:
+                segs.append('PCB groups: ' + ', '.join(f"{g.get('name')} ({g.get('count')})" for g in tg))
+    if segs:
+        drc_md.append(f"- **`{r.get('category','')}/{r.get('short_id','')}`** — {' | '.join(segs)}")
+if drc_md:
+    md.extend(['', '## DRC Breakdown', ''] + drc_md)
+
 with open(os.path.join(out_dir, 'REPORT.md'), 'w', encoding='utf-8') as f:
     f.write('\n'.join(md) + '\n')
 
@@ -1148,7 +1273,9 @@ for r in results:
     pills = [f'<span class="pill">{html.escape(str(r.get("eda_format","")))}</span>']
     rb = r.get('reimport_board')
     if rb:
-        pills.append(f'<span class="pill">SCH{"&#10003;" if rb.get("hasSchematic") else "&#10007;"} PCB{"&#10003;" if rb.get("hasPcb") else "&#10007;"}</span>')
+        sp = int(rb.get('schPages') or 0)
+        sp_tag = f'({sp}p)' if sp > 1 else ''
+        pills.append(f'<span class="pill">SCH{"&#10003;" + sp_tag if rb.get("hasSchematic") else "&#10007;"} PCB{"&#10003;" if rb.get("hasPcb") else "&#10007;"}</span>')
     if r.get('cbb_verified'):
         pills.append('<span class="pill pill-cbb">CBB verified</span>')
     rep = r.get('repairs') or {}
@@ -1157,16 +1284,28 @@ for r in results:
     if rep.get('footprints_linked'):
         pills.append(f'<span class="pill pill-cbb">FP linked {rep.get("footprints_linked",0)}/{rep.get("footprints_total",0)}</span>')
     drc = r.get('drc') or {}
+    detail_items = []
     if (drc.get('sch') or {}).get('ok'):
         sv = drc['sch']['value']
         se = sv.get('fatal', 0) + sv.get('errors', 0)
         pcls = 'pill pill-cbb' if se == 0 else 'pill pill-warn'
         pills.append(f'<span class="{pcls}">SCH DRC: {se}E/{sv.get("warnings",0)}W</span>')
+        for tr in (sv.get('topRules') or []):
+            detail_items.append(f'<li><span class="dt-tag">SCH</span> {html.escape(str(tr.get("rule","")))} <b>&times;{tr.get("count",0)}</b></li>')
     if (drc.get('pcb') or {}).get('ok'):
         pv = drc['pcb']['value']
         pc = pv.get('totalCount', 0)
         pcls = 'pill pill-cbb' if pc == 0 else 'pill pill-warn'
         pills.append(f'<span class="{pcls}">PCB DRC: {pc}</span>')
+        tb = pv.get('topBreakdown') or []
+        if tb:
+            for item in tb:
+                detail_items.append(f'<li><span class="dt-tag">PCB</span> {html.escape(str(item.get("category","")))} <b>&times;{item.get("count",0)}</b></li>')
+        else:
+            for g in (pv.get('topGroups') or []):
+                if (g.get('count') or 0) > 0:
+                    detail_items.append(f'<li><span class="dt-tag">PCB</span> {html.escape(str(g.get("name","")))} <b>&times;{g.get("count",0)}</b></li>')
+    drc_box = f'<details class="drc-box"><summary>DRC Breakdown ({len(detail_items)})</summary><ul>{"".join(detail_items)}</ul></details>' if detail_items else ''
     thumbs = ''
     if r.get('previews'):
         thumbs = '<div class="thumbs">' + ''.join(
@@ -1181,6 +1320,7 @@ for r in results:
         f'<span class="badge {bcls}">{html.escape(st)}</span></div>'
         f'<div class="meta">{"".join(pills)}</div>'
         + (f'<p class="note">{html.escape(note)}</p>' if note else '')
+        + drc_box
         + thumbs
         + '</div>'
     )
@@ -1222,6 +1362,10 @@ dash_html = f"""<!doctype html>
   .pill-cbb {{ border-color:#22c55e; color:#86efac; }}
   .pill-warn {{ border-color:#f59e0b; color:#fcd34d; }}
   .note {{ margin:0; font-size:12px; color:var(--muted); line-height:1.45; }}
+  .drc-box {{ background:#0f172a; border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:12px; }}
+  .drc-box summary {{ cursor:pointer; color:#93c5fd; font-weight:600; user-select:none; }}
+  .drc-box ul {{ margin:6px 0 2px; padding-left:16px; color:#cbd5e1; line-height:1.5; }}
+  .dt-tag {{ display:inline-block; font-size:10px; padding:1px 5px; border-radius:4px; background:#1e293b; color:#94a3b8; margin-right:4px; }}
   .thumbs {{ display:grid; grid-template-columns:1fr 1fr; gap:8px; }}
   .thumbs img {{ width:100%; height:130px; object-fit:contain; background:#0b1120; border:1px solid var(--border); border-radius:8px; cursor:zoom-in; }}
   #modal {{ display:none; position:fixed; inset:0; background:rgba(0,0,0,.85); align-items:center; justify-content:center; z-index:999; padding:24px; }}
@@ -1304,17 +1448,182 @@ const md = [
 ];
 results.forEach((r, i) => {
   const rb = r.reimport_board;
-  const btxt = rb ? `SCH:${rb.hasSchematic?'Y':'N'} / PCB:${rb.hasPcb?'Y':'N'}` : (r.status === 'SUCCESS' ? 'Bound' : '-');
+  const sp = rb ? Number(rb.schPages || 0) : 0;
+  const sf = rb ? (rb.hasSchematic ? (sp > 1 ? `${sp}p` : 'Y') : 'N') : '';
+  const btxt = rb ? `SCH:${sf} / PCB:${rb.hasPcb?'Y':'N'}` : (r.status === 'SUCCESS' ? 'Bound' : '-');
   const dparts = [];
   if (r.drc && r.drc.sch && r.drc.sch.ok) dparts.push(`S:${(r.drc.sch.value.fatal||0)+(r.drc.sch.value.errors||0)}E/${r.drc.sch.value.warnings||0}W`);
   if (r.drc && r.drc.pcb && r.drc.pcb.ok) dparts.push(`P:${r.drc.pcb.value.totalCount||0}`);
   md.push(`| ${i+1} | \`${r.category}\` | \`${r.short_id}\` | ${r.eda_format} | ${r.status} | ${btxt} | ${r.cbb_verified?'true':'-'} | ${dparts.join(' ')||'-'} | ${r.note||''} |`);
 });
+const drcMd = [];
+for (const r of results) {
+  const drc = r.drc || {};
+  const segs = [];
+  if (drc.sch && drc.sch.ok && Array.isArray(drc.sch.value.topRules) && drc.sch.value.topRules.length > 0) {
+    segs.push('SCH: ' + drc.sch.value.topRules.map(x => `${x.rule} (${x.count})`).join(', '));
+  }
+  if (drc.pcb && drc.pcb.ok) {
+    const pv = drc.pcb.value || {};
+    if (Array.isArray(pv.topBreakdown) && pv.topBreakdown.length > 0) {
+      segs.push('PCB: ' + pv.topBreakdown.map(x => `${x.category} (${x.count})`).join(', '));
+    } else if (Array.isArray(pv.topGroups)) {
+      const nz = pv.topGroups.filter(g => (g.count || 0) > 0);
+      if (nz.length > 0) segs.push('PCB groups: ' + nz.map(g => `${g.name} (${g.count})`).join(', '));
+    }
+  }
+  if (segs.length > 0) drcMd.push(`- **\`${r.category}/${r.short_id}\`** — ${segs.join(' | ')}`);
+}
+if (drcMd.length > 0) md.push('', '## DRC Breakdown', '', ...drcMd);
 fs.writeFileSync(path.join(outDir, 'REPORT.md'), md.join('\n') + '\n');
-const cards = results.map(r => `<div class="card"><b>${esc(r.short_id)}</b> [${esc(r.status)}] (${esc(r.eda_format)}) ${r.note ? '<p>'+esc(r.note)+'</p>' : ''}</div>`).join('\n');
-fs.writeFileSync(path.join(outDir, 'dashboard.html'), `<!doctype html><html><head><meta charset="utf-8"><title>Dashboard</title><style>body{font-family:sans-serif;background:#0f172a;color:#f1f5f9;padding:24px}.card{background:#1e293b;padding:12px;margin:8px 0;border-radius:8px}</style></head><body><h1>EDA &rarr; EasyEDA Pro Dashboard</h1>${cards}</body></html>`);
+
+const cards = results.map(r => {
+  const st = r.status || 'FAILED';
+  const bcls = st === 'SUCCESS' ? 'st-ok' : (st.startsWith('PARTIAL') ? 'st-warn' : (st.startsWith('BLOCKED') ? 'st-block' : 'st-fail'));
+  const pills = [`<span class="pill">${esc(r.eda_format)}</span>`];
+  const rb = r.reimport_board;
+  if (rb) {
+    const sp = Number(rb.schPages || 0);
+    const spTag = sp > 1 ? `(${sp}p)` : '';
+    pills.push(`<span class="pill">SCH${rb.hasSchematic ? '&#10003;' + spTag : '&#10007;'} PCB${rb.hasPcb ? '&#10003;' : '&#10007;'}</span>`);
+  }
+  if (r.cbb_verified) pills.push('<span class="pill pill-cbb">CBB verified</span>');
+  const rep = r.repairs || {};
+  if (rep.via_rule_synced) pills.push('<span class="pill pill-cbb">Via rule synced</span>');
+  if (rep.footprints_linked) pills.push(`<span class="pill pill-cbb">FP linked ${rep.footprints_linked}/${rep.footprints_total||0}</span>`);
+  const drc = r.drc || {};
+  const dItems = [];
+  if (drc.sch && drc.sch.ok) {
+    const sv = drc.sch.value;
+    const se = (sv.fatal || 0) + (sv.errors || 0);
+    pills.push(`<span class="${se === 0 ? 'pill pill-cbb' : 'pill pill-warn'}">SCH DRC: ${se}E/${sv.warnings||0}W</span>`);
+    for (const tr of (sv.topRules || [])) dItems.push(`<li><span class="dt-tag">SCH</span> ${esc(tr.rule)} <b>&times;${tr.count}</b></li>`);
+  }
+  if (drc.pcb && drc.pcb.ok) {
+    const pv = drc.pcb.value;
+    const pc = pv.totalCount || 0;
+    pills.push(`<span class="${pc === 0 ? 'pill pill-cbb' : 'pill pill-warn'}">PCB DRC: ${pc}</span>`);
+    if (Array.isArray(pv.topBreakdown) && pv.topBreakdown.length > 0) {
+      for (const tb of pv.topBreakdown) dItems.push(`<li><span class="dt-tag">PCB</span> ${esc(tb.category)} <b>&times;${tb.count}</b></li>`);
+    } else {
+      for (const g of (pv.topGroups || []).filter(x => (x.count || 0) > 0)) dItems.push(`<li><span class="dt-tag">PCB</span> ${esc(g.name)} <b>&times;${g.count}</b></li>`);
+    }
+  }
+  const drcBox = dItems.length > 0 ? `<details class="drc-box"><summary>DRC Breakdown (${dItems.length})</summary><ul>${dItems.join('')}</ul></details>` : '';
+  const thumbs = (r.previews && r.previews.length > 0)
+    ? '<div class="thumbs">' + r.previews.map(p => `<img src="${esc(p)}" loading="lazy" onclick="openModal(this.src)" alt="${esc(r.short_id)}" />`).join('') + '</div>'
+    : '';
+  const q = `${r.short_id||''} ${r.category||''} ${r.eda_format||''}`.toLowerCase();
+  return `<div class="card" data-status="${esc(st)}" data-q="${esc(q)}"><div class="card-head"><div><span class="cat">${esc(r.category)}</span><h3>${esc(r.short_id)}</h3></div><span class="badge ${bcls}">${esc(st)}</span></div><div class="meta">${pills.join('')}</div>${r.note ? '<p class="note">'+esc(r.note)+'</p>' : ''}${drcBox}${thumbs}</div>`;
+}).join('\n');
+
+const dashHtml = `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>EDA to EasyEDA Pro Conversion Dashboard</title>
+<style>
+  :root { --bg:#0f172a; --card:#1e293b; --muted:#94a3b8; --text:#f1f5f9; --border:#334155; --ok:#22c55e; --warn:#f59e0b; --block:#a855f7; --fail:#ef4444; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); padding:24px; }
+  header { max-width:1400px; margin:0 auto 20px; }
+  h1 { margin:0; font-size:22px; }
+  .sub { color:var(--muted); font-size:13px; margin-top:4px; }
+  .kpis { max-width:1400px; margin:0 auto 20px; display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; }
+  .kpi { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px 16px; }
+  .kpi .num { font-size:26px; font-weight:700; }
+  .kpi .lbl { font-size:12px; color:var(--muted); margin-top:4px; }
+  .toolbar { max-width:1400px; margin:0 auto 18px; display:flex; flex-wrap:wrap; gap:10px; align-items:center; }
+  .toolbar input { background:var(--card); border:1px solid var(--border); color:var(--text); border-radius:8px; padding:8px 12px; min-width:260px; }
+  .toolbar button { background:var(--card); border:1px solid var(--border); color:var(--text); border-radius:8px; padding:8px 12px; cursor:pointer; font-size:13px; }
+  .toolbar button.active { background:#2563eb; border-color:#2563eb; }
+  .toolbar a { margin-left:auto; color:#60a5fa; font-size:13px; text-decoration:none; }
+  .grid { max-width:1400px; margin:0 auto; display:grid; grid-template-columns:repeat(auto-fill,minmax(340px,1fr)); gap:14px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; padding:14px; display:flex; flex-direction:column; gap:10px; }
+  .card-head { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; }
+  .card h3 { margin:2px 0 0; font-size:15px; word-break:break-all; }
+  .cat { font-size:11px; color:#60a5fa; text-transform:uppercase; letter-spacing:.05em; }
+  .badge { font-size:11px; font-weight:600; padding:3px 8px; border-radius:999px; white-space:nowrap; }
+  .st-ok { background:rgba(34,197,94,.18); color:#86efac; }
+  .st-warn { background:rgba(245,158,11,.18); color:#fcd34d; }
+  .st-block { background:rgba(168,85,247,.18); color:#d8b4fe; }
+  .st-fail { background:rgba(239,68,68,.18); color:#fca5a5; }
+  .meta { display:flex; flex-wrap:wrap; gap:6px; }
+  .pill { font-size:11px; background:#0f172a; border:1px solid var(--border); padding:2px 8px; border-radius:6px; color:#cbd5e1; }
+  .pill-cbb { border-color:#22c55e; color:#86efac; }
+  .pill-warn { border-color:#f59e0b; color:#fcd34d; }
+  .note { margin:0; font-size:12px; color:var(--muted); line-height:1.45; }
+  .drc-box { background:#0f172a; border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:12px; }
+  .drc-box summary { cursor:pointer; color:#93c5fd; font-weight:600; user-select:none; }
+  .drc-box ul { margin:6px 0 2px; padding-left:16px; color:#cbd5e1; line-height:1.5; }
+  .dt-tag { display:inline-block; font-size:10px; padding:1px 5px; border-radius:4px; background:#1e293b; color:#94a3b8; margin-right:4px; }
+  .thumbs { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
+  .thumbs img { width:100%; height:130px; object-fit:contain; background:#0b1120; border:1px solid var(--border); border-radius:8px; cursor:zoom-in; }
+  #modal { display:none; position:fixed; inset:0; background:rgba(0,0,0,.85); align-items:center; justify-content:center; z-index:999; padding:24px; }
+  #modal img { max-width:95vw; max-height:92vh; border-radius:8px; background:#fff; }
+</style>
+</head>
+<body>
+<header>
+  <h1>EDA &rarr; EasyEDA Pro / CBB Conversion Dashboard</h1>
+  <div class="sub">Generated: ${esc(report.generated_at)} &middot; Client: ${esc(dist)} ${esc(ver)} &middot; Elapsed: ${esc(elapsed)}s</div>
+</header>
+<section class="kpis">
+  <div class="kpi"><div class="num">${summary.total}</div><div class="lbl">Total Projects</div></div>
+  <div class="kpi"><div class="num" style="color:var(--ok)">${summary.success_full}</div><div class="lbl">Full Success (SCH+PCB)</div></div>
+  <div class="kpi"><div class="num" style="color:var(--warn)">${summary.partial}</div><div class="lbl">Partial (SCH/PCB only)</div></div>
+  <div class="kpi"><div class="num" style="color:var(--block)">${summary.blocked_cadence}</div><div class="lbl">Cadence Binary</div></div>
+  <div class="kpi"><div class="num" style="color:var(--fail)">${summary.failed}</div><div class="lbl">Failed</div></div>
+  <div class="kpi"><div class="num" style="color:#38bdf8">${summary.cbb_verified}</div><div class="lbl">CBB Verified</div></div>
+</section>
+<div class="toolbar">
+  <input id="q" type="search" placeholder="Search project / category / format..." oninput="applyFilter()" />
+  <button class="active" onclick="setFilter('ALL',this)">All</button>
+  <button onclick="setFilter('SUCCESS',this)">Success</button>
+  <button onclick="setFilter('PARTIAL',this)">Partial</button>
+  <button onclick="setFilter('BLOCKED',this)">Blocked</button>
+  <button onclick="setFilter('FAILED',this)">Failed</button>
+  <a href="https://easyeda.github.io/easyeda-viewer/" target="_blank" rel="noopener">Open EasyEDA Online Local Viewer &nearr;</a>
+</div>
+<main class="grid" id="grid">${cards}</main>
+<div id="modal" onclick="this.style.display='none'"><img id="mimg" src="" /></div>
+<script>
+let cur='ALL';
+function setFilter(f,b){cur=f;document.querySelectorAll('.toolbar button').forEach(x=>x.classList.remove('active'));b.classList.add('active');applyFilter();}
+function applyFilter(){const q=document.getElementById('q').value.trim().toLowerCase();document.querySelectorAll('.card').forEach(c=>{const st=c.dataset.status||'';c.style.display=((cur==='ALL'||st.startsWith(cur))&&(!q||(c.dataset.q||'').includes(q)))?'':'none';});}
+function openModal(s){document.getElementById('mimg').src=s;document.getElementById('modal').style.display='flex';}
+</script>
+</body>
+</html>`;
+fs.writeFileSync(path.join(outDir, 'dashboard.html'), dashHtml);
 console.log(JSON.stringify(summary, null, 2));
 NODEEOF
+  fi
+}
+
+create_deliverable_pack() {
+  local out_dir="$1"
+  local prefer_cbb="$2"
+  local zip_out="${out_dir}/deliverable.zip"
+  local zip_tmp="${zip_out}.tmp"
+  rm -f "$zip_tmp"
+  local args=()
+  for f in dashboard.html REPORT.md conversion_report.json; do
+    [ -f "${out_dir}/${f}" ] && args+=("$f")
+  done
+  if [ "$prefer_cbb" = "true" ] && [ -d "${out_dir}/output/cbb" ] && find "${out_dir}/output/cbb" -type f | grep -q .; then
+    args+=("output/cbb")
+  elif [ -d "${out_dir}/output/epro2" ] && find "${out_dir}/output/epro2" -type f | grep -q .; then
+    args+=("output/epro2")
+  fi
+  if [ -d "${out_dir}/output/preview" ] && find "${out_dir}/output/preview" -type f | grep -q .; then
+    args+=("output/preview")
+  fi
+  if [ "${#args[@]}" -gt 0 ]; then
+    (cd "$out_dir" && zip -qr "$zip_tmp" "${args[@]}")
+    mv "$zip_tmp" "$zip_out"
+    echo "Deliverable: ${zip_out}"
   fi
 }
 
@@ -1407,10 +1716,12 @@ JSONL_FILE="${OUT_ABS}/.results.jsonl"
 if [ "$CBB_ONLY" = "true" ]; then
   mkdir -p "${OUT_SUB}/cbb"
   EPRO2_LIST="$(mktemp)"
+  IN_ABS=""
   if [ -f "$INPUT_PATH" ]; then
     printf '%s\n' "$INPUT_PATH" > "$EPRO2_LIST"
   elif [ -d "$INPUT_PATH" ]; then
-    find "$INPUT_PATH" -type f -iname '*.epro2' | sort > "$EPRO2_LIST"
+    IN_ABS="$(cd "$INPUT_PATH" && pwd)"
+    find "$IN_ABS" -type f -iname '*.epro2' | sort > "$EPRO2_LIST"
   else
     rm -f "$EPRO2_LIST"
     echo "[ERROR] InputPath not found: $INPUT_PATH" >&2
@@ -1422,6 +1733,12 @@ if [ "$CBB_ONLY" = "true" ]; then
     clean_base="$(printf '%s' "$bn" | sed -E 's/_CBB$//I')"
     if [ -n "$ONLY_ID" ] && [ "$bn" != "$ONLY_ID" ] && [ "$clean_base" != "$ONLY_ID" ]; then continue; fi
     cat_name="default"
+    if [ -n "$IN_ABS" ]; then
+      rel_path="${ef#"$IN_ABS"/}"
+      if [ "$rel_path" != "$ef" ] && [ "${rel_path#*/}" != "$rel_path" ]; then
+        cat_name="${rel_path%%/*}"
+      fi
+    fi
     dst_cbb="${OUT_SUB}/cbb/${cat_name}/${clean_base}_CBB.epro2"
     rep_tmp="$(mktemp)"
     if patch_epro2_and_cbb "$ef" "" "$dst_cbb" "$rep_tmp"; then
@@ -1446,6 +1763,7 @@ if [ "$CBB_ONLY" = "true" ]; then
   echo ""
   echo "=== SUMMARY (--cbb-only) ==="
   write_all_reports "$JSONL_FILE" "$OUT_ABS" "cbb-only-patcher" "offline" "none" "$ELAPSED"
+  [ "$PACK_MODE" = "true" ] && create_deliverable_pack "$OUT_ABS" "true"
   rm -f "$JSONL_FILE"
   exit 0
 fi
@@ -1456,6 +1774,14 @@ if [ -z "$CLIENT_EXE" ]; then
   exit 1
 fi
 echo "[INFO] Detected ${CLIENT_DIST} ${CLIENT_VERSION} at ${CLIENT_EXE}"
+
+DOC_JSON="$("$CLIENT_EXE" doctor 2>/dev/null || true)"
+if [ "$(json_get "$DOC_JSON" "value.connected" 2>/dev/null || true)" != "true" ]; then
+  echo "[ERROR] ${CLIENT_DIST} desktop client is not running or CLI bridge is disconnected." >&2
+  echo "        Please open EasyEDA Pro / JLCEDA Pro desktop client (Half-Offline or Offline mode), wait 3 seconds, and re-run." >&2
+  echo "        (请先打开嘉立创EDA专业版 / EasyEDA Pro 客户端，确保处于半离线或全离线模式后重试。)" >&2
+  exit 3
+fi
 
 SOURCES_ROOT="${OUT_ABS}/sources"
 mkdir -p "${SOURCES_ROOT}" "${OUT_SUB}/eprj3" "${OUT_SUB}/epro2" "${OUT_SUB}/cbb" "${OUT_SUB}/preview"
@@ -1633,33 +1959,38 @@ while IFS=$'\t' read -r CAT ORIG_NAME ENT_PATH IS_ARC; do
   fi
   expand_nested_archives "$DEST_SRC"
 
-  SCHDOC="$(find "$DEST_SRC" -type f -iname '*.schdoc' ! -path '*/History/*' ! -path '*/history/*' | sort | head -n 1 || true)"
-  PCBDOC="$(find "$DEST_SRC" -type f -iname '*.pcbdoc' ! -path '*/History/*' ! -path '*/history/*' | sort | head -n 1 || true)"
-  OLDSCH="$(find "$DEST_SRC" -type f -iname '*.sch' ! -path '*/History/*' ! -path '*/history/*' | sort | head -n 1 || true)"
-  OLDPCB="$(find "$DEST_SRC" -type f -iname '*.pcb' ! -path '*/History/*' ! -path '*/history/*' | sort | head -n 1 || true)"
+  SCHDOC_LIST="$(find "$DEST_SRC" -type f -iname '*.schdoc' ! -path '*/History/*' ! -path '*/history/*' | sort || true)"
+  PCBDOC_LIST="$(find "$DEST_SRC" -type f -iname '*.pcbdoc' ! -path '*/History/*' ! -path '*/history/*' | sort || true)"
+  OLDSCH_LIST="$(find "$DEST_SRC" -type f -iname '*.sch' ! -path '*/History/*' ! -path '*/history/*' | sort || true)"
+  OLDPCB_LIST="$(find "$DEST_SRC" -type f -iname '*.pcb' ! -path '*/History/*' ! -path '*/history/*' | sort || true)"
+  SCHDOC="$(printf '%s\n' "$SCHDOC_LIST" | head -n 1)"
+  PCBDOC="$(printf '%s\n' "$PCBDOC_LIST" | head -n 1)"
+  OLDSCH="$(printf '%s\n' "$OLDSCH_LIST" | head -n 1)"
+  OLDPCB="$(printf '%s\n' "$OLDPCB_LIST" | head -n 1)"
   KICAD_ANY="$(find "$DEST_SRC" -type f \( -iname '*.kicad_pro' -o -iname '*.kicad_sch' -o -iname '*.kicad_pcb' \) ! -path '*/History/*' | head -n 1 || true)"
   DSN_FILE="$(find "$DEST_SRC" -type f -iname '*.dsn' ! -path '*/History/*' | head -n 1 || true)"
-  BRD_FILE="$(find "$DEST_SRC" -type f -iname '*.brd' ! -path '*/History/*' | head -n 1 || true)"
+  BRD_LIST="$(find "$DEST_SRC" -type f -iname '*.brd' ! -path '*/History/*' | sort || true)"
+  BRD_FILE="$(printf '%s\n' "$BRD_LIST" | head -n 1)"
   CAD_ASCII="$(find "$DEST_SRC" -type f \( -iname '*.edf' -o -iname '*.edif' -o -iname '*.ebrd' -o -iname '*.edra' -o -iname '*.alg' \) | head -n 1 || true)"
   ASC_FILE="$(find "$DEST_SRC" -type f -iname '*.asc' | head -n 1 || true)"
   EPRO_FILE="$(find "$DEST_SRC" -type f \( -iname '*.epro' -o -iname '*.epro2' \) | head -n 1 || true)"
 
-  EDA_FMT="Unknown"; IMP_MODE="paired"; API_TYPE=""; SCH_PICK=""; PCB_PICK=""; SINGLE_ZIP_PATTERN=""; NOTE=""
+  EDA_FMT="Unknown"; IMP_MODE="paired"; API_TYPE=""; SCH_LIST=""; PCB_LIST=""; SINGLE_ZIP_PATTERN=""; NOTE=""
 
   if [ -n "$KICAD_ANY" ]; then
     EDA_FMT="KiCad"; IMP_MODE="single"; API_TYPE="KiCad"; SINGLE_ZIP_PATTERN="kicad"
   elif [ -n "$SCHDOC" ] || [ -n "$PCBDOC" ]; then
     EDA_FMT="Altium Designer"; IMP_MODE="paired"; API_TYPE="Altium Designer"
-    if [ -n "$SCHDOC" ]; then SCH_PICK="$SCHDOC"
-    elif [ -n "$OLDSCH" ]; then SCH_PICK="$OLDSCH"; NOTE="legacy .Sch staged as .SchDoc"
+    if [ -n "$SCHDOC" ]; then SCH_LIST="$SCHDOC_LIST"
+    elif [ -n "$OLDSCH" ]; then SCH_LIST="$OLDSCH_LIST"; NOTE="legacy .Sch staged as .SchDoc"
     fi
-    PCB_PICK="$PCBDOC"
+    PCB_LIST="$PCBDOC_LIST"
   elif [ -n "$EPRO_FILE" ]; then
     EDA_FMT="EasyEDA Pro"; IMP_MODE="single"; API_TYPE="$PRO_FILE_TYPE"; SINGLE_ZIP_PATTERN="epro"
   elif [ -n "$CAD_ASCII" ]; then
     EDA_FMT="OrCAD/Allegro ASCII"; IMP_MODE="single"; API_TYPE="Allegro"; SINGLE_ZIP_PATTERN="cadence_ascii"
   elif [ -n "$BRD_FILE" ] && is_eagle_brd "$BRD_FILE"; then
-    EDA_FMT="EAGLE"; IMP_MODE="paired"; API_TYPE="EAGLE"; SCH_PICK="$OLDSCH"; PCB_PICK="$BRD_FILE"
+    EDA_FMT="EAGLE"; IMP_MODE="paired"; API_TYPE="EAGLE"; SCH_LIST="$OLDSCH_LIST"; PCB_LIST="$BRD_LIST"
   elif [ -n "$DSN_FILE" ] || [ -n "$BRD_FILE" ]; then
     EDA_FMT="OrCAD/Allegro Binary"; IMP_MODE="blocked"
   elif [ -n "$OLDSCH" ] || [ -n "$OLDPCB" ]; then
@@ -1668,13 +1999,15 @@ while IFS=$'\t' read -r CAT ORIG_NAME ENT_PATH IS_ARC; do
     else
       EDA_FMT="Protel"; API_TYPE="Protel"
     fi
-    IMP_MODE="paired"; SCH_PICK="$OLDSCH"; PCB_PICK="$OLDPCB"
+    IMP_MODE="paired"; SCH_LIST="$OLDSCH_LIST"; PCB_LIST="$OLDPCB_LIST"
   elif [ -n "$ASC_FILE" ]; then
     if is_ltspice_asc "$ASC_FILE"; then EDA_FMT="LTspice"; API_TYPE="LTspice"
     else EDA_FMT="PADS"; API_TYPE="PADS"
     fi
     IMP_MODE="single"; SINGLE_ZIP_PATTERN="asc"
   fi
+  SCH_PICK="$(printf '%s\n' "$SCH_LIST" | head -n 1)"
+  PCB_PICK="$(printf '%s\n' "$PCB_LIST" | head -n 1)"
 
   echo ""
   echo "[${IDX}/${TOTAL_FOUND}] ${CAT}/${SID_SHORT} (${EDA_FMT})"
@@ -1718,22 +2051,54 @@ while IFS=$'\t' read -r CAT ORIG_NAME ENT_PATH IS_ARC; do
   else
     SCH_ST_PATH=""; SCH_ST_NAME=""
     PCB_ST_PATH=""; PCB_ST_NAME=""
-    if [ -n "$SCH_PICK" ]; then
-      SCH_EXT=".${SCH_PICK##*.}"
-      [ "$API_TYPE" = "Altium Designer" ] && SCH_EXT=".SchDoc"
-      SCH_ST_NAME="${SID_SHORT}${SCH_EXT}"
-      SCH_ST_PATH="${P_STAGE}/${SCH_ST_NAME}"
-      cp "$SCH_PICK" "$SCH_ST_PATH"
+    SCH_FILES_JSON="["; SCH_CNT=0
+    if [ -n "$SCH_LIST" ]; then
+      SCH_TOTAL="$(printf '%s\n' "$SCH_LIST" | grep -c . || true)"
+      while IFS= read -r sf; do
+        [ -z "$sf" ] && continue
+        SCH_CNT=$((SCH_CNT + 1))
+        SCH_EXT=".${sf##*.}"
+        [ "$API_TYPE" = "Altium Designer" ] && SCH_EXT=".SchDoc"
+        if [ "$SCH_TOTAL" -le 1 ]; then
+          sname="${SID_SHORT}${SCH_EXT}"
+        else
+          sbase="$(safe_slug "$(basename "$sf" "$SCH_EXT")")"
+          sbase="$(printf '%s' "$sbase" | cut -c1-20)"
+          sname="s${SCH_CNT}_${sbase}${SCH_EXT}"
+        fi
+        spath="${P_STAGE}/${sname}"
+        cp "$sf" "$spath"
+        if [ "$SCH_CNT" -eq 1 ]; then SCH_ST_PATH="$spath"; SCH_ST_NAME="$sname"; fi
+        [ "$SCH_CNT" -gt 1 ] && SCH_FILES_JSON="${SCH_FILES_JSON},"
+        SCH_FILES_JSON="${SCH_FILES_JSON}$(printf '{"path":"%s","name":"%s"}' "$spath" "$sname")"
+      done <<< "$SCH_LIST"
     fi
-    if [ -n "$PCB_PICK" ]; then
-      PCB_EXT=".${PCB_PICK##*.}"
-      [ "$API_TYPE" = "Altium Designer" ] && PCB_EXT=".PcbDoc"
-      PCB_ST_NAME="${SID_SHORT}${PCB_EXT}"
-      PCB_ST_PATH="${P_STAGE}/${PCB_ST_NAME}"
-      cp "$PCB_PICK" "$PCB_ST_PATH"
+    SCH_FILES_JSON="${SCH_FILES_JSON}]"
+
+    PCB_FILES_JSON="["; PCB_CNT=0
+    if [ -n "$PCB_LIST" ]; then
+      PCB_TOTAL="$(printf '%s\n' "$PCB_LIST" | grep -c . || true)"
+      while IFS= read -r pf; do
+        [ -z "$pf" ] && continue
+        PCB_CNT=$((PCB_CNT + 1))
+        PCB_EXT=".${pf##*.}"
+        [ "$API_TYPE" = "Altium Designer" ] && PCB_EXT=".PcbDoc"
+        if [ "$PCB_TOTAL" -le 1 ]; then
+          pname="${SID_SHORT}${PCB_EXT}"
+        else
+          pname="p${PCB_CNT}_${SID_SHORT}${PCB_EXT}"
+        fi
+        ppath="${P_STAGE}/${pname}"
+        cp "$pf" "$ppath"
+        if [ "$PCB_CNT" -eq 1 ]; then PCB_ST_PATH="$ppath"; PCB_ST_NAME="$pname"; fi
+        [ "$PCB_CNT" -gt 1 ] && PCB_FILES_JSON="${PCB_FILES_JSON},"
+        PCB_FILES_JSON="${PCB_FILES_JSON}$(printf '{"path":"%s","name":"%s"}' "$ppath" "$pname")"
+      done <<< "$PCB_LIST"
     fi
-    ARGS_JSON="$(printf '{"action":"import_and_export","projectId":"%s","importMode":"paired","fileType":"%s","schPath":"%s","schName":"%s","pcbPath":"%s","pcbName":"%s","eprj3ParentFolder":"%s","outputEpro2":"%s"}' \
-      "$SID_SHORT" "$API_TYPE" "$SCH_ST_PATH" "$SCH_ST_NAME" "$PCB_ST_PATH" "$PCB_ST_NAME" "$P_EPRJ3" "$OUT_EPRO2")"
+    PCB_FILES_JSON="${PCB_FILES_JSON}]"
+
+    ARGS_JSON="$(printf '{"action":"import_and_export","projectId":"%s","importMode":"paired","fileType":"%s","schPath":"%s","schName":"%s","schFiles":%s,"pcbPath":"%s","pcbName":"%s","pcbFiles":%s,"eprj3ParentFolder":"%s","outputEpro2":"%s"}' \
+      "$SID_SHORT" "$API_TYPE" "$SCH_ST_PATH" "$SCH_ST_NAME" "$SCH_FILES_JSON" "$PCB_ST_PATH" "$PCB_ST_NAME" "$PCB_FILES_JSON" "$P_EPRJ3" "$OUT_EPRO2")"
   fi
 
   IMP_OUT="$("$CLIENT_EXE" invoke --session "$SESSION_ID" --timeout "$TIMEOUT_MS" --args "$ARGS_JSON" --code-file "$CONVERT_JS" || true)"
@@ -1810,15 +2175,27 @@ while IFS=$'\t' read -r CAT ORIG_NAME ENT_PATH IS_ARC; do
 
   PREV_CSV=""
   if [ -n "$VIEWER_DIR" ] && [ -f "${VIEWER_DIR}/scripts/export.mjs" ] && command -v node >/dev/null 2>&1; then
-    P1="${OUT_SUB}/preview/${CAT}/${SID_SHORT}_SCH.png"
-    if node "${VIEWER_DIR}/scripts/export.mjs" "$VERIFY_SRC" --doc 1 -o "$P1" --width 1600 >/dev/null 2>&1 && [ -f "$P1" ]; then
-      PREV_CSV="output/preview/${CAT}/${SID_SHORT}_SCH.png"
-    fi
-    if [ "$STATUS" = "SUCCESS" ]; then
-      P2="${OUT_SUB}/preview/${CAT}/${SID_SHORT}_PCB.png"
-      if node "${VIEWER_DIR}/scripts/export.mjs" "$VERIFY_SRC" --doc 2 -o "$P2" --width 1600 >/dev/null 2>&1 && [ -f "$P2" ]; then
-        PREV_CSV="${PREV_CSV:+${PREV_CSV}|}output/preview/${CAT}/${SID_SHORT}_PCB.png"
-      fi
+    V_LIST="$(node "${VIEWER_DIR}/scripts/export.mjs" "$VERIFY_SRC" --list 2>/dev/null || true)"
+    if [ -n "$V_LIST" ]; then
+      V_SCH_IDX=0; V_PCB_IDX=0
+      while IFS= read -r vline; do
+        if printf '%s' "$vline" | grep -qE '^[[:space:]]*[0-9]+[[:space:]]+.+[[:space:]]+\[(SCH_PAGE|PCB)\][[:space:]]+'; then
+          dnum="$(printf '%s' "$vline" | sed -E 's/^[[:space:]]*([0-9]+)[[:space:]].*/\1/')"
+          dtype="$(printf '%s' "$vline" | sed -E 's/.*\[(SCH_PAGE|PCB)\].*/\1/')"
+          out_png=""
+          if [ "$dtype" = "SCH_PAGE" ]; then
+            V_SCH_IDX=$((V_SCH_IDX + 1))
+            if [ "$V_SCH_IDX" -gt 1 ]; then out_png="${SID_SHORT}_SCH${V_SCH_IDX}.png"; else out_png="${SID_SHORT}_SCH.png"; fi
+          else
+            V_PCB_IDX=$((V_PCB_IDX + 1))
+            if [ "$V_PCB_IDX" -gt 1 ]; then out_png="${SID_SHORT}_PCB${V_PCB_IDX}.png"; else out_png="${SID_SHORT}_PCB.png"; fi
+          fi
+          pfull="${OUT_SUB}/preview/${CAT}/${out_png}"
+          if node "${VIEWER_DIR}/scripts/export.mjs" "$VERIFY_SRC" --doc "$dnum" -o "$pfull" --width 1600 >/dev/null 2>&1 && [ -f "$pfull" ]; then
+            PREV_CSV="${PREV_CSV:+${PREV_CSV}|}output/preview/${CAT}/${out_png}"
+          fi
+        fi
+      done <<< "$V_LIST"
     fi
   fi
 
@@ -1831,5 +2208,6 @@ ELAPSED="$(( $(date +%s) - START_TS ))"
 echo ""
 echo "=== SUMMARY ==="
 write_all_reports "$JSONL_FILE" "$OUT_ABS" "$CLIENT_DIST" "$CLIENT_VERSION" "$CLIENT_EXE" "$ELAPSED"
+[ "$PACK_MODE" = "true" ] && create_deliverable_pack "$OUT_ABS" "$CBB_MODE"
 echo "Report   : ${OUT_ABS}/REPORT.md"
 echo "Dashboard: ${OUT_ABS}/dashboard.html"

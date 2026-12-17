@@ -33,6 +33,8 @@ param(
 
     [switch]$NoLinkFootprints,
 
+    [switch]$Pack,
+
     [ValidateSet('auto', 'lceda-pro', 'easyeda-pro')]
     [string]$Edition = 'auto',
 
@@ -635,8 +637,8 @@ function Discover-SourceProjects {
         $edaFormat = 'Unknown'
         $importMode = 'paired'
         $apiFileType = ''
-        $schPick = ''
-        $pcbPick = ''
+        $schFiles = @()
+        $pcbFiles = @()
         $bundleFiles = @()
         $warnings = @()
 
@@ -650,12 +652,12 @@ function Discover-SourceProjects {
             $importMode = 'paired'
             $apiFileType = 'Altium Designer'
             if ($schDoc.Count -gt 0) {
-                $schPick = $schDoc[0]
+                $schFiles = @($schDoc)
             } elseif ($oldSch.Count -gt 0) {
-                $schPick = $oldSch[0]
+                $schFiles = @($oldSch)
                 $warnings += 'LEGACY_SCH_UPGRADED_TO_SCHDOC'
             }
-            if ($pcbDoc.Count -gt 0) { $pcbPick = $pcbDoc[0] }
+            if ($pcbDoc.Count -gt 0) { $pcbFiles = @($pcbDoc) }
         } elseif ($eproFiles.Count -gt 0) {
             $edaFormat = 'EasyEDA Pro'
             $importMode = 'single'
@@ -670,8 +672,8 @@ function Discover-SourceProjects {
             $edaFormat = 'EAGLE'
             $importMode = 'paired'
             $apiFileType = 'EAGLE'
-            $pcbPick = $brdFiles[0]
-            if ($oldSch.Count -gt 0) { $schPick = $oldSch[0] }
+            $pcbFiles = @($brdFiles)
+            if ($oldSch.Count -gt 0) { $schFiles = @($oldSch) }
         } elseif ($dsnFiles.Count -gt 0 -or $brdFiles.Count -gt 0) {
             $edaFormat = 'OrCAD/Allegro Binary'
             $importMode = 'blocked'
@@ -686,8 +688,8 @@ function Discover-SourceProjects {
                 $apiFileType = 'Protel'
             }
             $importMode = 'paired'
-            if ($oldSch.Count -gt 0) { $schPick = $oldSch[0] }
-            if ($oldPcb.Count -gt 0) { $pcbPick = $oldPcb[0] }
+            if ($oldSch.Count -gt 0) { $schFiles = @($oldSch) }
+            if ($oldPcb.Count -gt 0) { $pcbFiles = @($oldPcb) }
         } elseif ($ascFiles.Count -gt 0) {
             if (Test-LtspiceAsc -FilePath $ascFiles[0]) {
                 $edaFormat = 'LTspice'
@@ -701,8 +703,8 @@ function Discover-SourceProjects {
         }
 
         if ($importMode -eq 'paired') {
-            if (-not $schPick) { $warnings += 'MISSING_SCH' }
-            if (-not $pcbPick) { $warnings += 'MISSING_PCB' }
+            if (@($schFiles).Count -eq 0) { $warnings += 'MISSING_SCH' }
+            if (@($pcbFiles).Count -eq 0) { $warnings += 'MISSING_PCB' }
         }
 
         [void]$projects.Add([PSCustomObject]@{
@@ -714,8 +716,8 @@ function Discover-SourceProjects {
             EdaFormat    = $edaFormat
             ImportMode   = $importMode
             ApiFileType  = $apiFileType
-            SchFile      = $schPick
-            PcbFile      = $pcbPick
+            SchFiles     = @($schFiles)
+            PcbFiles     = @($pcbFiles)
             BundleFiles  = $bundleFiles
             Warnings     = $warnings
         })
@@ -908,6 +910,10 @@ function Repair-EpruContent {
     $schDevsEmpty = @{}  # sch_dev_uuid -> @{ docHeadIdx; metaIdx }
     $schComps = @{}      # comp_id -> @{ des; uid; dev; devAttrIdx }
     $pcbMetaToBind = New-Object 'System.Collections.Generic.List[int]'
+    $boardUuids = New-Object 'System.Collections.Generic.List[string]'
+    $schUuids = New-Object 'System.Collections.Generic.List[string]'
+    $schPageMetas = New-Object 'System.Collections.Generic.List[int]'
+    $pcbDocCount = 0
 
     for ($i = 0; $i -lt $lines.Count; $i++) {
         $line = $lines[$i]
@@ -922,14 +928,24 @@ function Repair-EpruContent {
                 $curDocType = [string](Get-JsonProp -Obj $b -Name 'docType')
                 $curDocUuid = [string](Get-JsonProp -Obj $b -Name 'uuid')
                 $curDocHeadIdx = $i
-                if ($curDocType -eq 'BOARD' -and (-not $boardUuid) -and $curDocUuid) {
-                    $boardUuid = $curDocUuid
+                if ($curDocType -eq 'BOARD' -and $curDocUuid) {
+                    if (-not $boardUuid) { $boardUuid = $curDocUuid }
+                    if (-not $boardUuids.Contains($curDocUuid)) { [void]$boardUuids.Add($curDocUuid) }
+                } elseif ($curDocType -eq 'SCH' -and $curDocUuid) {
+                    if (-not $schUuids.Contains($curDocUuid)) { [void]$schUuids.Add($curDocUuid) }
+                } elseif ($curDocType -eq 'PCB') {
+                    $pcbDocCount++
                 }
             } catch {
                 $curDocType = ''
                 $curDocUuid = ''
                 $curDocHeadIdx = -1
             }
+            continue
+        }
+
+        if ($curDocType -eq 'SCH_PAGE' -and $hp.Contains('"type":"META"')) {
+            [void]$schPageMetas.Add($i)
             continue
         }
 
@@ -961,7 +977,8 @@ function Repair-EpruContent {
                     $cid = [string](Get-JsonProp -Obj $h -Name 'id')
                     $attrs = Get-JsonProp -Obj $b -Name 'attrs'
                     if ($cid) {
-                        $pcbComps[$cid] = @{
+                        $ckey = $curDocUuid + '|' + $cid
+                        $pcbComps[$ckey] = @{
                             des = [string](Get-JsonProp -Obj $attrs -Name 'Designator')
                             uid = [string](Get-JsonProp -Obj $attrs -Name 'Unique ID')
                             dev = [string](Get-JsonProp -Obj $attrs -Name 'Device')
@@ -973,12 +990,13 @@ function Repair-EpruContent {
                 try {
                     $b = ($line.Substring($sep + 2).TrimEnd('|')) | ConvertFrom-Json
                     $parentId = [string](Get-JsonProp -Obj $b -Name 'parentId')
-                    if ($parentId -and $pcbComps.ContainsKey($parentId)) {
+                    $pkey = $curDocUuid + '|' + $parentId
+                    if ($parentId -and $pcbComps.ContainsKey($pkey)) {
                         $k = [string](Get-JsonProp -Obj $b -Name 'key')
                         $v = [string](Get-JsonProp -Obj $b -Name 'value')
-                        if ($k -eq 'Designator') { $pcbComps[$parentId]['des'] = $v }
-                        elseif ($k -eq 'Unique ID') { $pcbComps[$parentId]['uid'] = $v }
-                        elseif ($k -eq 'Device') { $pcbComps[$parentId]['dev'] = $v }
+                        if ($k -eq 'Designator') { $pcbComps[$pkey]['des'] = $v }
+                        elseif ($k -eq 'Unique ID') { $pcbComps[$pkey]['uid'] = $v }
+                        elseif ($k -eq 'Device') { $pcbComps[$pkey]['dev'] = $v }
                     }
                 } catch {}
             }
@@ -991,7 +1009,8 @@ function Repair-EpruContent {
                     $cid = [string](Get-JsonProp -Obj $h -Name 'id')
                     $attrs = Get-JsonProp -Obj $b -Name 'attrs'
                     if ($cid) {
-                        $schComps[$cid] = @{
+                        $ckey = $curDocUuid + '|' + $cid
+                        $schComps[$ckey] = @{
                             des        = [string](Get-JsonProp -Obj $attrs -Name 'Designator')
                             uid        = [string](Get-JsonProp -Obj $attrs -Name 'Unique ID')
                             dev        = [string](Get-JsonProp -Obj $attrs -Name 'Device')
@@ -1004,14 +1023,15 @@ function Repair-EpruContent {
                 try {
                     $b = ($line.Substring($sep + 2).TrimEnd('|')) | ConvertFrom-Json
                     $parentId = [string](Get-JsonProp -Obj $b -Name 'parentId')
-                    if ($parentId -and $schComps.ContainsKey($parentId)) {
+                    $pkey = $curDocUuid + '|' + $parentId
+                    if ($parentId -and $schComps.ContainsKey($pkey)) {
                         $k = [string](Get-JsonProp -Obj $b -Name 'key')
                         $v = [string](Get-JsonProp -Obj $b -Name 'value')
-                        if ($k -eq 'Designator') { $schComps[$parentId]['des'] = $v }
-                        elseif ($k -eq 'Unique ID') { $schComps[$parentId]['uid'] = $v }
+                        if ($k -eq 'Designator') { $schComps[$pkey]['des'] = $v }
+                        elseif ($k -eq 'Unique ID') { $schComps[$pkey]['uid'] = $v }
                         elseif ($k -eq 'Device') {
-                            $schComps[$parentId]['dev'] = $v
-                            $schComps[$parentId]['devAttrIdx'] = $i
+                            $schComps[$pkey]['dev'] = $v
+                            $schComps[$pkey]['devAttrIdx'] = $i
                         }
                     }
                 } catch {}
@@ -1025,6 +1045,33 @@ function Repair-EpruContent {
             $lines[$mi] = $lines[$mi].Replace('"board":""', ('"board":"' + $boardUuid + '"'))
             $boundCount++
             $changed = $true
+        }
+    }
+
+    # Repair 1b: Consolidate multi-sheet SCH imports into one unified SCH under primary Board (single-PCB projects)
+    $dropDocUuids = @{}
+    if ($pcbDocCount -le 1 -and $schUuids.Count -gt 1) {
+        $primarySch = $schUuids[0]
+        for ($si = 1; $si -lt $schUuids.Count; $si++) { $dropDocUuids[$schUuids[$si]] = $true }
+        for ($bi = 1; $bi -lt $boardUuids.Count; $bi++) { $dropDocUuids[$boardUuids[$bi]] = $true }
+        $pageOrder = 0
+        foreach ($pmi in $schPageMetas) {
+            $pageOrder++
+            $pLine = $lines[$pmi]
+            $pSep = $pLine.IndexOf('||')
+            $ph = $pLine.Substring(0, $pSep)
+            $pb = $pLine.Substring($pSep + 2)
+            $pTail = if ($pb.EndsWith('|')) { '|' } else { '' }
+            try {
+                $pObj = ($pb.TrimEnd('|')) | ConvertFrom-Json
+                $curSch = [string](Get-JsonProp -Obj $pObj -Name 'schematic')
+                if ($curSch -and $dropDocUuids.ContainsKey($curSch)) {
+                    Set-JsonProp -Obj $pObj -Name 'schematic' -Value $primarySch
+                    Set-JsonProp -Obj $pObj -Name 'zIndex' -Value $pageOrder
+                    $lines[$pmi] = $ph + '||' + ($pObj | ConvertTo-Json -Compress -Depth 20) + $pTail
+                    $changed = $true
+                }
+            } catch {}
         }
     }
 
@@ -1197,6 +1244,27 @@ function Repair-EpruContent {
                 }
             }
         }
+    }
+
+    if ($dropDocUuids.Count -gt 0) {
+        $filtered = New-Object 'System.Collections.Generic.List[string]'
+        $skipping = $false
+        foreach ($fl in $lines) {
+            if ($fl.Length -ge 15 -and $fl.Substring(0, [Math]::Min(90, $fl.Length)).Contains('"type":"DOCHEAD"') -and $fl.Contains('||')) {
+                $skipping = $false
+                try {
+                    $db = ($fl.Substring($fl.IndexOf('||') + 2).TrimEnd('|')) | ConvertFrom-Json
+                    $ddt = [string](Get-JsonProp -Obj $db -Name 'docType')
+                    $ddu = [string](Get-JsonProp -Obj $db -Name 'uuid')
+                    if (($ddt -eq 'BOARD' -or $ddt -eq 'SCH') -and $ddu -and $dropDocUuids.ContainsKey($ddu)) {
+                        $skipping = $true
+                    }
+                } catch {}
+            }
+            if (-not $skipping) { [void]$filtered.Add($fl) }
+        }
+        $lines = $filtered
+        $changed = $true
     }
 
     return [PSCustomObject]@{
@@ -1440,7 +1508,8 @@ function Write-ReportFiles {
         $idx++
         $bTxt = '-'
         if ($r.PSObject.Properties['reimport_board'] -and $r.reimport_board) {
-            $schFlag = if ($r.reimport_board.hasSchematic) { 'Y' } else { 'N' }
+            $sp = if ($r.reimport_board.PSObject.Properties['schPages']) { [int]$r.reimport_board.schPages } else { 0 }
+            $schFlag = if ($r.reimport_board.hasSchematic) { if ($sp -gt 1) { "${sp}p" } else { 'Y' } } else { 'N' }
             $pcbFlag = if ($r.reimport_board.hasPcb) { 'Y' } else { 'N' }
             $bTxt = "SCH:$schFlag / PCB:$pcbFlag"
         } elseif ($r.status -eq 'SUCCESS') {
@@ -1461,6 +1530,44 @@ function Write-ReportFiles {
             if ($dParts.Count -gt 0) { $drcTxt = ($dParts -join ' ') }
         }
         [void]$md.Add(('| {0} | `{1}` | `{2}` | {3} | {4} | {5} | {6} | {7} | {8} |' -f $idx, $r.category, $r.short_id, $r.eda_format, $r.status, $bTxt, $cbbTxt, $drcTxt, $r.note))
+    }
+
+    # Optional DRC Breakdown section
+    $drcDetailsMd = New-Object System.Collections.ArrayList
+    foreach ($r in $Report.results) {
+        if (-not ($r.PSObject.Properties['drc'] -and $r.drc)) { continue }
+        $seg = @()
+        if ($r.drc.PSObject.Properties['sch'] -and $r.drc.sch -and $r.drc.sch.ok) {
+            $sv = $r.drc.sch.value
+            $topR = if ($sv.PSObject.Properties['topRules'] -and $sv.topRules) { @($sv.topRules) } else { @() }
+            if ($topR.Count -gt 0) {
+                $rStr = (@($topR | ForEach-Object { ('{0} ({1})' -f $_.rule, $_.count) }) -join ', ')
+                $seg += ('SCH: ' + $rStr)
+            }
+        }
+        if ($r.drc.PSObject.Properties['pcb'] -and $r.drc.pcb -and $r.drc.pcb.ok) {
+            $pv = $r.drc.pcb.value
+            $topB = if ($pv.PSObject.Properties['topBreakdown'] -and $pv.topBreakdown) { @($pv.topBreakdown) } else { @() }
+            if ($topB.Count -gt 0) {
+                $bStr = (@($topB | ForEach-Object { ('{0} ({1})' -f $_.category, $_.count) }) -join ', ')
+                $seg += ('PCB: ' + $bStr)
+            } elseif ($pv.PSObject.Properties['topGroups'] -and $pv.topGroups) {
+                $nonZero = @($pv.topGroups | Where-Object { $_.count -gt 0 })
+                if ($nonZero.Count -gt 0) {
+                    $gStr = (@($nonZero | ForEach-Object { ('{0} ({1})' -f $_.name, $_.count) }) -join ', ')
+                    $seg += ('PCB groups: ' + $gStr)
+                }
+            }
+        }
+        if ($seg.Count -gt 0) {
+            [void]$drcDetailsMd.Add(('- **`{0}/{1}`** — {2}' -f $r.category, $r.short_id, ($seg -join ' | ')))
+        }
+    }
+    if ($drcDetailsMd.Count -gt 0) {
+        [void]$md.Add('')
+        [void]$md.Add('## DRC Breakdown')
+        [void]$md.Add('')
+        foreach ($dl in $drcDetailsMd) { [void]$md.Add($dl) }
     }
 
     $mdPath = Join-Path $OutRoot 'REPORT.md'
@@ -1487,7 +1594,9 @@ function Write-ReportFiles {
         if ($r.cbb_verified) { $cbbBadge = '<span class="pill pill-cbb">CBB verified</span>' }
         $boardBadge = ''
         if ($r.PSObject.Properties['reimport_board'] -and $r.reimport_board) {
-            $bs = if ($r.reimport_board.hasSchematic) { 'SCH&#10003;' } else { 'SCH&#10007;' }
+            $sp = if ($r.reimport_board.PSObject.Properties['schPages']) { [int]$r.reimport_board.schPages } else { 0 }
+            $spTag = if ($sp -gt 1) { "($sp" + 'p)' } else { '' }
+            $bs = if ($r.reimport_board.hasSchematic) { 'SCH&#10003;' + $spTag } else { 'SCH&#10007;' }
             $bp = if ($r.reimport_board.hasPcb) { 'PCB&#10003;' } else { 'PCB&#10007;' }
             $boardBadge = '<span class="pill">' + $bs + ' ' + $bp + '</span>'
         }
@@ -1501,17 +1610,37 @@ function Write-ReportFiles {
             }
         }
         $drcBadge = ''
+        $drcDetailHtml = ''
         if ($r.PSObject.Properties['drc'] -and $r.drc) {
+            $detailItems = New-Object System.Collections.ArrayList
             if ($r.drc.PSObject.Properties['sch'] -and $r.drc.sch -and $r.drc.sch.ok) {
                 $sv = $r.drc.sch.value
                 $se = $sv.fatal + $sv.errors
                 $cls = if ($se -eq 0) { 'pill pill-cbb' } else { 'pill pill-warn' }
                 $drcBadge += ('<span class="{0}">SCH DRC: {1}E/{2}W</span>' -f $cls, $se, $sv.warnings)
+                if ($sv.PSObject.Properties['topRules'] -and $sv.topRules) {
+                    foreach ($tr in @($sv.topRules)) {
+                        [void]$detailItems.Add('<li><span class="dt-tag">SCH</span> ' + [System.Net.WebUtility]::HtmlEncode([string]$tr.rule) + ' <b>&times;' + $tr.count + '</b></li>')
+                    }
+                }
             }
             if ($r.drc.PSObject.Properties['pcb'] -and $r.drc.pcb -and $r.drc.pcb.ok) {
                 $pv = $r.drc.pcb.value
                 $cls = if ($pv.totalCount -eq 0) { 'pill pill-cbb' } else { 'pill pill-warn' }
                 $drcBadge += ('<span class="{0}">PCB DRC: {1}</span>' -f $cls, $pv.totalCount)
+                $topB = if ($pv.PSObject.Properties['topBreakdown'] -and $pv.topBreakdown) { @($pv.topBreakdown) } else { @() }
+                if ($topB.Count -gt 0) {
+                    foreach ($tb in $topB) {
+                        [void]$detailItems.Add('<li><span class="dt-tag">PCB</span> ' + [System.Net.WebUtility]::HtmlEncode([string]$tb.category) + ' <b>&times;' + $tb.count + '</b></li>')
+                    }
+                } elseif ($pv.PSObject.Properties['topGroups'] -and $pv.topGroups) {
+                    foreach ($tg in @($pv.topGroups | Where-Object { $_.count -gt 0 })) {
+                        [void]$detailItems.Add('<li><span class="dt-tag">PCB</span> ' + [System.Net.WebUtility]::HtmlEncode([string]$tg.name) + ' <b>&times;' + $tg.count + '</b></li>')
+                    }
+                }
+            }
+            if ($detailItems.Count -gt 0) {
+                $drcDetailHtml = '<details class="drc-box"><summary>DRC Breakdown (' + $detailItems.Count + ')</summary><ul>' + ($detailItems -join '') + '</ul></details>'
             }
         }
         $noteEsc = [System.Net.WebUtility]::HtmlEncode([string]$r.note)
@@ -1524,6 +1653,9 @@ function Write-ReportFiles {
         [void]$cardsHtml.AppendLine('  <div class="meta"><span class="pill">' + $fmtEsc + '</span>' + $boardBadge + $cbbBadge + $repairBadge + $drcBadge + '</div>')
         if ($noteEsc) {
             [void]$cardsHtml.AppendLine('  <p class="note">' + $noteEsc + '</p>')
+        }
+        if ($drcDetailHtml) {
+            [void]$cardsHtml.AppendLine('  ' + $drcDetailHtml)
         }
         if ($imgBlock) {
             [void]$cardsHtml.AppendLine('  ' + $imgBlock)
@@ -1569,6 +1701,10 @@ function Write-ReportFiles {
   .pill-cbb { border-color:#22c55e; color:#86efac; }
   .pill-warn { border-color:#f59e0b; color:#fcd34d; }
   .note { margin:0; font-size:12px; color:var(--muted); line-height:1.45; }
+  .drc-box { background:#0f172a; border:1px solid var(--border); border-radius:8px; padding:6px 10px; font-size:12px; }
+  .drc-box summary { cursor:pointer; color:#93c5fd; font-weight:600; user-select:none; }
+  .drc-box ul { margin:6px 0 2px; padding-left:16px; color:#cbd5e1; line-height:1.5; }
+  .dt-tag { display:inline-block; font-size:10px; padding:1px 5px; border-radius:4px; background:#1e293b; color:#94a3b8; margin-right:4px; }
   .thumbs { display:grid; grid-template-columns:1fr 1fr; gap:8px; }
   .thumbs img { width:100%; height:130px; object-fit:contain; background:#0b1120; border:1px solid var(--border); border-radius:8px; cursor:zoom-in; }
   #modal { display:none; position:fixed; inset:0; background:rgba(0,0,0,.85); align-items:center; justify-content:center; z-index:999; padding:24px; }
@@ -1630,6 +1766,61 @@ function openModal(src) {
 "@
     $dashPath = Join-Path $OutRoot 'dashboard.html'
     Write-Utf8NoBom -Path $dashPath -Text $html
+}
+
+function New-DeliverablePack {
+    param(
+        [string]$OutRoot,
+        [bool]$PreferCbb = $true
+    )
+    $zipPath = Join-Path $OutRoot 'deliverable.zip'
+    $tmp = $zipPath + '.tmp'
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    $outAbs = [System.IO.Path]::GetFullPath($OutRoot).TrimEnd('\')
+    $filesToAdd = New-Object System.Collections.ArrayList
+
+    foreach ($topName in @('dashboard.html', 'REPORT.md', 'conversion_report.json')) {
+        $p = Join-Path $outAbs $topName
+        if (Test-Path -LiteralPath $p -PathType Leaf) { [void]$filesToAdd.Add($p) }
+    }
+    $subDirs = @()
+    $cbbDir = Join-Path (Join-Path $outAbs 'output') 'cbb'
+    $epro2Dir = Join-Path (Join-Path $outAbs 'output') 'epro2'
+    $prevDir = Join-Path (Join-Path $outAbs 'output') 'preview'
+    if ($PreferCbb -and (Test-Path -LiteralPath $cbbDir) -and @(Get-ChildItem -LiteralPath $cbbDir -Recurse -File -ErrorAction SilentlyContinue).Count -gt 0) {
+        $subDirs += $cbbDir
+    } elseif (Test-Path -LiteralPath $epro2Dir) {
+        $subDirs += $epro2Dir
+    }
+    if (Test-Path -LiteralPath $prevDir) { $subDirs += $prevDir }
+
+    foreach ($sd in $subDirs) {
+        foreach ($fi in @(Get-ChildItem -LiteralPath $sd -Recurse -File -ErrorAction SilentlyContinue)) {
+            [void]$filesToAdd.Add($fi.FullName)
+        }
+    }
+
+    $fs = [System.IO.File]::Create($tmp)
+    $za = New-Object System.IO.Compression.ZipArchive($fs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+    try {
+        foreach ($fp in $filesToAdd) {
+            $rel = To-ForwardSlash ($fp.Substring($outAbs.Length).TrimStart('\'))
+            $ze = $za.CreateEntry($rel, [System.IO.Compression.CompressionLevel]::Optimal)
+            $bytes = [System.IO.File]::ReadAllBytes($fp)
+            $zs = $ze.Open()
+            try {
+                if ($bytes.Length -gt 0) { $zs.Write($bytes, 0, $bytes.Length) }
+            } finally {
+                $zs.Dispose()
+            }
+        }
+    } finally {
+        $za.Dispose()
+        $fs.Dispose()
+    }
+    if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
+    Move-Item -LiteralPath $tmp -Destination $zipPath -Force
+    return $zipPath
 }
 
 # ==================== MAIN ====================
@@ -1776,6 +1967,10 @@ if ($CbbOnly) {
         results             = $cbbResults
     }
     Write-ReportFiles -Report $repCbb -OutRoot $OutFull
+    if ($Pack) {
+        $packPath = New-DeliverablePack -OutRoot $OutFull -PreferCbb $true
+        Write-Host ("Deliverable: {0}" -f $packPath)
+    }
     Write-Host "`n=== SUMMARY (-CbbOnly) ==="
     Write-Host ($sumCbb | ConvertTo-Json)
     exit 0
@@ -1786,7 +1981,10 @@ Write-Host ("[INFO] Detected {0} {1} at {2} (PS {3})" -f $client.Distribution, $
 
 $docRes = Invoke-ProcessUtf8 -FileName $client.Executable -ArgList @('doctor') -WaitMs 20000
 if (-not $docRes.Json -or (-not $docRes.Json.ok) -or (-not $docRes.Json.value.connected)) {
-    Write-Warning "Desktop client bridge is not connected yet (doctor: $($docRes.StdOut)). Ensure EasyEDA Pro / JLCEDA Pro is open."
+    Write-Host ("[ERROR] {0} desktop client is not running or CLI bridge is disconnected." -f $client.Distribution) -ForegroundColor Red
+    Write-Host "        Please open EasyEDA Pro / JLCEDA Pro desktop client (Half-Offline or Offline mode), wait 3 seconds, and re-run."
+    Write-Host "        (请先打开嘉立创EDA专业版 / EasyEDA Pro 客户端，确保处于半离线或全离线模式后重试。)"
+    exit 3
 }
 
 $SourcesRoot = Join-Path $OutFull 'sources'
@@ -1974,21 +2172,42 @@ try {
                     $invArgs['primaryName'] = $zipName
                 }
             } else {
-                if ($proj.SchFile) {
-                    $schExt = if ($proj.ApiFileType -eq 'Altium Designer') { '.SchDoc' } else { [System.IO.Path]::GetExtension($proj.SchFile) }
-                    $schName = $proj.ShortId + $schExt
+                $stagedSch = New-Object System.Collections.ArrayList
+                $schCount = @($proj.SchFiles).Count
+                for ($si = 0; $si -lt $schCount; $si++) {
+                    $srcSch = $proj.SchFiles[$si]
+                    $schExt = if ($proj.ApiFileType -eq 'Altium Designer') { '.SchDoc' } else { [System.IO.Path]::GetExtension($srcSch) }
+                    if ($schCount -eq 1) {
+                        $schName = $proj.ShortId + $schExt
+                    } else {
+                        $leafBase = Get-SafeSlug -Name ([System.IO.Path]::GetFileNameWithoutExtension($srcSch))
+                        if ($leafBase.Length -gt 20) { $leafBase = $leafBase.Substring(0, 20) }
+                        $schName = ('s{0}_{1}{2}' -f ($si + 1), $leafBase, $schExt)
+                    }
                     $schStage = Join-Path $pStage $schName
-                    [System.IO.File]::Copy($proj.SchFile, $schStage, $true)
-                    $invArgs['schPath'] = (To-ForwardSlash $schStage)
-                    $invArgs['schName'] = $schName
+                    [System.IO.File]::Copy($srcSch, $schStage, $true)
+                    [void]$stagedSch.Add(@{ path = (To-ForwardSlash $schStage); name = $schName })
                 }
-                if ($proj.PcbFile) {
-                    $pcbExt = if ($proj.ApiFileType -eq 'Altium Designer') { '.PcbDoc' } else { [System.IO.Path]::GetExtension($proj.PcbFile) }
-                    $pcbName = $proj.ShortId + $pcbExt
+                if ($stagedSch.Count -gt 0) {
+                    $invArgs['schFiles'] = $stagedSch.ToArray()
+                    $invArgs['schPath'] = $stagedSch[0]['path']
+                    $invArgs['schName'] = $stagedSch[0]['name']
+                }
+
+                $stagedPcb = New-Object System.Collections.ArrayList
+                $pcbCount = @($proj.PcbFiles).Count
+                for ($pi = 0; $pi -lt $pcbCount; $pi++) {
+                    $srcPcb = $proj.PcbFiles[$pi]
+                    $pcbExt = if ($proj.ApiFileType -eq 'Altium Designer') { '.PcbDoc' } else { [System.IO.Path]::GetExtension($srcPcb) }
+                    $pcbName = if ($pcbCount -eq 1) { $proj.ShortId + $pcbExt } else { ('p{0}_{1}{2}' -f ($pi + 1), $proj.ShortId, $pcbExt) }
                     $pcbStage = Join-Path $pStage $pcbName
-                    [System.IO.File]::Copy($proj.PcbFile, $pcbStage, $true)
-                    $invArgs['pcbPath'] = (To-ForwardSlash $pcbStage)
-                    $invArgs['pcbName'] = $pcbName
+                    [System.IO.File]::Copy($srcPcb, $pcbStage, $true)
+                    [void]$stagedPcb.Add(@{ path = (To-ForwardSlash $pcbStage); name = $pcbName })
+                }
+                if ($stagedPcb.Count -gt 0) {
+                    $invArgs['pcbFiles'] = $stagedPcb.ToArray()
+                    $invArgs['pcbPath'] = $stagedPcb[0]['path']
+                    $invArgs['pcbName'] = $stagedPcb[0]['name']
                 }
             }
 
@@ -2202,6 +2421,10 @@ $report = [PSCustomObject]@{
 }
 
 Write-ReportFiles -Report $report -OutRoot $OutFull
+if ($Pack) {
+    $packPath = New-DeliverablePack -OutRoot $OutFull -PreferCbb ([bool]$Cbb)
+    Write-Host ("Deliverable: {0}" -f $packPath)
+}
 Write-Host "`n=== SUMMARY ==="
 Write-Host ($summary | ConvertTo-Json)
 Write-Host ("Report   : {0}" -f (Join-Path $OutFull 'REPORT.md'))

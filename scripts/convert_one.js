@@ -88,25 +88,84 @@ if (action === 'import_and_export') {
     }
     out.importedPrimary = imported;
   } else {
-    // Paired mode: import SCH first (or PCB alone if SCH missing), then import PCB into Existing Project
-    if (args.schPath && args.schName) {
-      const schFile = await readCleanFile(args.schPath, args.schName);
+    // Paired mode: import all SCH sheets first (or PCB alone if SCH missing), then import PCB(s) into Existing Project
+    const schList = Array.isArray(args.schFiles) && args.schFiles.length > 0
+      ? args.schFiles.filter((x) => x && x.path && x.name)
+      : (args.schPath && args.schName ? [{ path: args.schPath, name: args.schName }] : []);
+    const pcbList = Array.isArray(args.pcbFiles) && args.pcbFiles.length > 0
+      ? args.pcbFiles.filter((x) => x && x.path && x.name)
+      : (args.pcbPath && args.pcbName ? [{ path: args.pcbPath, name: args.pcbName }] : []);
+
+    if (schList.length > 0) {
+      const sch0 = await readCleanFile(schList[0].path, schList[0].name);
       imported = await eda.sys_FileManager.importProjectByProjectFile(
-        schFile,
+        sch0,
         fileType,
         importOpts,
         saveToNew
       );
       if (!imported || !imported.uuid) {
-        throw new Error(`SCH import returned empty for ${args.schName} (fileType=${fileType || 'auto'})`);
+        throw new Error(`SCH import returned empty for ${schList[0].name} (fileType=${fileType || 'auto'})`);
       }
       out.importedSch = imported;
+      out.importedSchCount = 1;
 
-      if (args.pcbPath && args.pcbName) {
-        const pcbFile = await readCleanFile(args.pcbPath, args.pcbName);
+      for (let i = 1; i < schList.length; i++) {
+        const schExtra = await readCleanFile(schList[i].path, schList[i].name);
+        const extraRes = await eda.sys_FileManager.importProjectByProjectFile(
+          schExtra,
+          fileType,
+          importOpts,
+          {
+            operation: 'Existing Project',
+            existingProjectUuid: imported.uuid,
+          }
+        );
+        if (!extraRes || !extraRes.uuid) {
+          throw new Error(`Additional SCH sheet import returned empty for ${schList[i].name} (sheet ${i + 1}/${schList.length})`);
+        }
+        out.importedSchCount++;
+      }
+
+      if (pcbList.length > 0) {
         const pcbType = args.pcbFileType || fileType;
-        const pcbRes = await eda.sys_FileManager.importProjectByProjectFile(
-          pcbFile,
+        out.importedPcbCount = 0;
+        for (const pItem of pcbList) {
+          const pcbFile = await readCleanFile(pItem.path, pItem.name);
+          const pcbRes = await eda.sys_FileManager.importProjectByProjectFile(
+            pcbFile,
+            pcbType,
+            importOpts,
+            {
+              operation: 'Existing Project',
+              existingProjectUuid: imported.uuid,
+            }
+          );
+          if (!pcbRes || !pcbRes.uuid) {
+            throw new Error(`PCB import returned empty for ${pItem.name} (fileType=${pcbType || 'auto'})`);
+          }
+          out.importedPcb = pcbRes;
+          out.importedPcbCount++;
+        }
+      }
+    } else if (pcbList.length > 0) {
+      const pcbType = args.pcbFileType || fileType;
+      const pcb0 = await readCleanFile(pcbList[0].path, pcbList[0].name);
+      imported = await eda.sys_FileManager.importProjectByProjectFile(
+        pcb0,
+        pcbType,
+        importOpts,
+        saveToNew
+      );
+      if (!imported || !imported.uuid) {
+        throw new Error(`PCB-only import returned empty for ${pcbList[0].name} (fileType=${pcbType || 'auto'})`);
+      }
+      out.importedPcb = imported;
+      out.importedPcbCount = 1;
+      for (let i = 1; i < pcbList.length; i++) {
+        const pcbExtra = await readCleanFile(pcbList[i].path, pcbList[i].name);
+        const extraRes = await eda.sys_FileManager.importProjectByProjectFile(
+          pcbExtra,
           pcbType,
           importOpts,
           {
@@ -114,26 +173,13 @@ if (action === 'import_and_export') {
             existingProjectUuid: imported.uuid,
           }
         );
-        if (!pcbRes || !pcbRes.uuid) {
-          throw new Error(`PCB import returned empty for ${args.pcbName} (fileType=${pcbType || 'auto'})`);
+        if (!extraRes || !extraRes.uuid) {
+          throw new Error(`Additional PCB import returned empty for ${pcbList[i].name}`);
         }
-        out.importedPcb = pcbRes;
+        out.importedPcbCount++;
       }
-    } else if (args.pcbPath && args.pcbName) {
-      const pcbFile = await readCleanFile(args.pcbPath, args.pcbName);
-      const pcbType = args.pcbFileType || fileType;
-      imported = await eda.sys_FileManager.importProjectByProjectFile(
-        pcbFile,
-        pcbType,
-        importOpts,
-        saveToNew
-      );
-      if (!imported || !imported.uuid) {
-        throw new Error(`PCB-only import returned empty for ${args.pcbName} (fileType=${pcbType || 'auto'})`);
-      }
-      out.importedPcb = imported;
     } else {
-      throw new Error('Neither primaryPath, schPath, nor pcbPath was provided');
+      throw new Error('Neither primaryPath, schFiles/schPath, nor pcbFiles/pcbPath was provided');
     }
   }
 
@@ -220,7 +266,7 @@ if (action === 'verify_cbb') {
             }
             const topRules = Object.entries(ruleCounts)
               .sort((a, b) => b[1] - a[1])
-              .slice(0, 6)
+              .slice(0, 8)
               .map(([rule, count]) => ({ rule, count }));
             return {
               passed: (fatal + errors) === 0,
@@ -240,16 +286,31 @@ if (action === 'verify_cbb') {
             const docReady = await eda.dmt_EditorControl.waitForDocumentReady(tabId, 45000);
             if (!docReady) throw new Error('waitForDocumentReady timed out for PCB');
             if (eda.pcb_Drc && typeof eda.pcb_Drc.checkDetailed === 'function') {
-              const det = await eda.pcb_Drc.checkDetailed({ includeGroups: true });
+              const det = await eda.pcb_Drc.checkDetailed({ includeGroups: true, includeViolations: true, maxViolations: 500 });
               const groups = Array.isArray(det.groups)
-                ? det.groups.slice().sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 6)
+                ? det.groups.slice().sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 8)
                 : [];
+              const viols = Array.isArray(det.violations) ? det.violations : [];
+              const bdMap = {};
+              for (const v of viols) {
+                const rn = (v && v.ruleName) ? String(v.ruleName) : 'DRC';
+                const t1 = (v && v.obj1Type) ? String(v.obj1Type) : '';
+                const t2 = (v && v.obj2Type) ? String(v.obj2Type) : '';
+                const key = (t1 && t2) ? `${rn}: ${t1} <-> ${t2}` : (t1 ? `${rn}: ${t1}` : rn);
+                bdMap[key] = (bdMap[key] || 0) + 1;
+              }
+              const topBreakdown = Object.entries(bdMap)
+                .sort((a, b) => b[1] - a[1])
+                .slice(0, 8)
+                .map(([category, count]) => ({ category, count }));
               return {
                 state: det.state || 'unknown',
                 passed: det.state === 'passed' || (det.totalCount === 0 && (det.failedItems || 0) === 0),
                 totalCount: Number(det.totalCount || 0),
                 failedItems: Number(det.failedItems || 0),
+                sampledCount: viols.length,
                 topGroups: groups,
+                topBreakdown,
               };
             }
             const legacy = await eda.pcb_Drc.check(true, false, true);

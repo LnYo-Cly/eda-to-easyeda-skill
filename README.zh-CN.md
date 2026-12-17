@@ -2,6 +2,7 @@
 
 [English](README.md) | **简体中文**
 
+[![CI](https://github.com/LnYo-Cly/eda-to-easyeda-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/LnYo-Cly/eda-to-easyeda-skill/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Windows | macOS | Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#环境要求)
 [![Dependencies: Zero Python / Zero Node](https://img.shields.io/badge/Runtime-Zero%20Python%20%7C%20Zero%20Node-brightgreen.svg)](#环境要求)
@@ -68,11 +69,11 @@ git clone https://github.com/LnYo-Cly/eda-to-easyeda-skill.git .cursor/skills/ed
 # 1. 1 秒环境体检
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" -Doctor
 
-# 2. 全量批量转化 + 生成 CBB + 可选 DRC 体检 + 断点续传
+# 2. 全量批量转化 + 生成 CBB + DRC 体检明细 + 断点续传 + 一键打包 deliverable.zip
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
   -InputPath "D:\boards.zip" `
   -OutputDir "D:\out" `
-  -Cbb -RunDrc -Resume
+  -Cbb -RunDrc -Resume -Pack
 
 # 3. 已有 .epro2 极速批量转 CBB（无需启动客户端；同样自动修复默认过孔规则与原理图封装关联）
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
@@ -87,11 +88,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
 # 1. 1 秒环境体检
 bash ./scripts/convert.sh --doctor
 
-# 2. 全量批量转化 + 生成 CBB + 可选 DRC 体检 + 断点续传
+# 2. 全量批量转化 + 生成 CBB + DRC 体检明细 + 断点续传 + 一键打包 deliverable.zip
 bash ./scripts/convert.sh \
   --input "/path/to/boards.zip" \
   --output "/path/to/out" \
-  --cbb --drc --resume
+  --cbb --drc --resume --pack
 
 # 3. 已有 .epro2 极速批量转 CBB（无需启动客户端；同样自动修复默认过孔规则与原理图封装关联）
 bash ./scripts/convert.sh \
@@ -106,7 +107,7 @@ bash ./scripts/convert.sh \
 
 | 源 EDA 软件 | 自动识别的后缀 | 处理方式 |
 | :--- | :--- | :--- |
-| **Altium Designer** | `.SchDoc`、`.PcbDoc`、旧版 OLE2 `.Sch` | 自动合并原理图与 PCB 到同一工程，并修复同一 `Board` 绑定 |
+| **Altium Designer** | `.SchDoc`、`.PcbDoc`、旧版 OLE2 `.Sch` | 支持多页原理图依次合并导入同一工程，并自动修复同一 `Board` 绑定 |
 | **Protel** | 旧版 ASCII `.Sch`、`.Pcb` | 按 `Protel` 模式导入 |
 | **KiCad** | `.kicad_pro`、`.kicad_sch`、`.kicad_pcb` | 自动整理打包后按 `KiCad` 模式导入 |
 | **EAGLE** | `.sch`、`.brd` | 通过文件魔数与 Cadence Allegro `.brd` 自动区分后导入 |
@@ -122,8 +123,8 @@ bash ./scripts/convert.sh \
 
 如果直接让大模型调用通用 CLI 去批量转几十块板子，既费 Token 又容易反复踩坑。本 Skill 将确定性流程全部固化到脚本里（0 Token、高稳定）：
 
-1. **客户端读文件白名单与纯文件名限制**：自动暂存到客户端 `projects/` 临时子目录并剔除路径斜杠，结束后自动清理，0 残留。
-2. **修复 PCB 未绑定到同一 Board**：顺序导入 `.SchDoc` 与 `.PcbDoc` 后 PCB 默认脱离 Board，脚本自动同步修复 `.eprj3`、`.epcb2` 与 `.epro2`（`.epru`）中的 Board 绑定，并通过回导接口验真。
+1. **客户端连接快速检测与读文件白名单**：启动前自动通过 `doctor` 检测客户端桥接状态（未打开客户端时秒级给出中文/英文提示并退出，避免干等超时）；导入文件自动暂存到客户端 `projects/` 临时子目录并剔除路径斜杠，结束后自动清理，0 残留。
+2. **多页原理图支持 + 修复 PCB 未绑定到同一 Board**：支持将工程内所有 `.SchDoc` / `.Sch` 原理图分页全部导入同一工程，并自动同步修复 `.eprj3`、`.epcb2` 与 `.epro2`（`.epru`）中的 Board 绑定，通过回导接口验真。
 3. **自动关联原理图 ↔ PCB 封装（消除 `MISSFOOTPRINT` 报错）**：顺序导入后原理图器件的封装字段往往为空，脚本通过 `Unique ID` 与位号（`Designator`）无歧义匹配 PCB 实际封装并自动回填（同一原理图符号对应多个不同 PCB 封装时自动克隆器件定义），且绝不覆盖已有封装（可用 `-NoLinkFootprints` / `--no-link-footprints` 关闭）。
 4. **精准同步未修改的 AD 出厂默认过孔规则（消除海量误报）**：许多原厂 Altium 工程保留了出厂默认的 `50/28 mil` 锁死过孔规则，但板子上实际使用的是更小过孔（如 `14–30 mil`），导致导入后瞬间报出上千条过孔违规。脚本**仅在确认默认规则严格等于 AD 出厂锁死的 `50/28 mil` 时**，才按板子实际过孔范围扩展规则并将推荐值设为板子最常用过孔尺寸；**绝不修改任何物理过孔，也绝不放宽电气间距（Clearance）、网络表（Netlist）等安全规则**（可用 `-NoSyncViaRules` / `--no-sync-via-rules` 关闭）。
 5. **自动 CBB 化并验真**：自动修改 `.epro2` 内 `project2.json` 的 `cbb_project: true`，并调用客户端 `extractProjectInfo` 校验 `cbbProject === true`。
@@ -146,9 +147,10 @@ bash ./scripts/convert.sh \
 
 ```text
 <output_dir>/
-├── REPORT.md                 # Markdown 转化、CBB 校验与 DRC 汇总表
-├── dashboard.html            # 离线单文件可视化验收看板（支持搜索、筛选、缩略图放大）
+├── REPORT.md                 # Markdown 转化、CBB 校验与 DRC 报错明细分类报告
+├── dashboard.html            # 离线单文件可视化验收看板（支持搜索、筛选、DRC 明细展开、缩略图放大）
 ├── conversion_report.json    # 结构化日志（同时作为 --resume 断点续传缓存）
+├── deliverable.zip           # 可选一键交付压缩包（加 -Pack / --pack 参数生成，解压即可看看板）
 ├── sources/                  # 规范递归解压后的源文件目录
 └── output/
     ├── eprj3/<分类>/<工程ID>/   # 嘉立创EDA专业版文件夹工程（已完成 Board 绑定）

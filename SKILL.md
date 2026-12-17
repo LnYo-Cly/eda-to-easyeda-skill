@@ -33,7 +33,7 @@ Convert single or batched external EDA projects into **EasyEDA Pro / JLCEDA Pro 
 
 | Source EDA | Detected Extensions | Mode | Notes |
 | :--- | :--- | :--- | :--- |
-| **Altium Designer** | `.SchDoc`, `.PcbDoc`, legacy OLE2 `.Sch` | Auto (paired SCH → PCB) | Legacy `.Sch` with OLE2 header is auto-staged as `.SchDoc`; uppercase `.PCBDOC` normalized |
+| **Altium Designer** | `.SchDoc`, `.PcbDoc`, legacy OLE2 `.Sch` | Auto (paired multi-sheet SCH → PCB) | Imports all `.SchDoc` sheets into one project; legacy `.Sch` with OLE2 header is auto-staged as `.SchDoc`; uppercase `.PCBDOC` normalized |
 | **Protel** | ASCII `.Sch` / `.Pcb` | Auto (`Protel`) | Non-OLE2 legacy Protel files |
 | **KiCad** | `.kicad_pro`, `.kicad_sch`, `.kicad_pcb` | Auto (`KiCad`) | Bundled cleanly into a single import zip |
 | **EAGLE** | XML/binary EAGLE `.sch` + `.brd` | Auto (`EAGLE`) | Magic-byte check disambiguates EAGLE `.brd` vs Cadence Allegro `.brd` |
@@ -82,7 +82,8 @@ Optional Windows flags:
 - `-Doctor` — 1-second read-only environment diagnostics (JSON output)
 - `-CbbOnly` — directly patch existing `.epro2` file(s) into CBB `.epro2` (`cbb_project: true`, Board binding, untouched AD default via-rule sync, and SCH↔PCB footprint linking — zero client launch)
 - `-Resume` — skip already-`SUCCESS` projects recorded in `<output_dir>\conversion_report.json`
-- `-RunDrc` — run Schematic & PCB DRC audit and include error/warning counts in reports & dashboard
+- `-RunDrc` — run Schematic & PCB DRC audit and include error/warning counts plus violation breakdowns in reports & dashboard
+- `-Pack` — bundle a shareable `deliverable.zip` (dashboard, reports, CBB/epro2, and previews)
 - `-NoSyncViaRules` — disable automatic sync of untouched Altium factory-default `RoutingVias` rule (`50/28 mil` locked)
 - `-NoLinkFootprints` — disable automatic SCH↔PCB footprint linking for empty SCH `DEVICE` records
 - `-Edition lceda-pro|easyeda-pro` — select edition when both are installed
@@ -105,6 +106,7 @@ Optional macOS / Linux flags:
 - `--cbb-only`
 - `--resume`
 - `--drc`
+- `--pack`
 - `--no-sync-via-rules`
 - `--no-link-footprints`
 - `--edition lceda-pro|easyeda-pro`
@@ -136,8 +138,8 @@ Once the deterministic baseline conversion succeeds, the agent can optionally as
 
 ## Key Engineering Pitfalls Already Handled by the Scripts
 
-1. **Client file-read whitelist:** `SYS_FileSystem.readFileFromFileSystem` only reads inside the client's `projects/` root, and `importProjectByProjectFile` requires a clean basename (no slashes) in `File.name`. The script stages files cleanly into a temporary subfolder under the client's `projects/` directory and always removes it in `finally`.
-2. **Paired SCH + PCB Board binding:** Sequential import (`SCH` → `Existing Project` `PCB`) leaves the PCB unbound (`"board": ""`). The script automatically binds the PCB to the project's primary `Board` UUID across `.eprj3`, `.epcb2`, and `.epro2` (`.epru`), verified via re-import.
+1. **Client file-read whitelist & fail-fast bridge check:** `SYS_FileSystem.readFileFromFileSystem` only reads inside the client's `projects/` root, and `importProjectByProjectFile` requires a clean basename (no slashes) in `File.name`. The script verifies desktop bridge connectivity up front (exiting cleanly with code `3` if the client is closed), stages files cleanly into a temporary subfolder under the client's `projects/` directory, and always removes it in `finally`.
+2. **Paired multi-sheet SCH + PCB Board binding:** Imports all schematic sheets sequentially into one project, then imports the PCB and automatically binds it to the project's primary `Board` UUID across `.eprj3`, `.epcb2`, and `.epro2` (`.epru`), verified via re-import.
 3. **Automatic SCH ↔ PCB footprint linking (eliminates `MISSFOOTPRINT`):** Sequential import leaves schematic `DEVICE` records with empty `Footprint: ""` while PCB components already carry the real footprint UUIDs. The script matches SCH and PCB components unambiguously (`Unique ID` + `Designator`), links empty SCH `DEVICE` footprints (cloning shared `DEVICE` definitions cleanly when one schematic symbol maps to multiple distinct PCB footprints), and syncs the repaired `.eprj3` from verified re-import. Never overwrites existing footprints (opt-out: `-NoLinkFootprints` / `--no-link-footprints`).
 4. **Surgical sync of untouched Altium default `RoutingVias` rule:** Many vendor Altium PCBs leave Altium's factory-default `RoutingVias` rule locked at `50/28 mil` (`min=pref=max`) while placing smaller vias (`14–30 mil`), triggering hundreds or thousands of false via DRC violations. **Strictly and only** when the default `RADIUS` rule is untouched factory `50/28 mil` (`minRadius=defRadius=maxRadius=25`, `minInner=defInner=maxInner=14`), the script expands the rule bounds to cover the board's actual vias and sets the preferred size to the board's most common via size. It **never** modifies physical vias or relaxes `Clearance`, `Netlist`, or other electrical safety rules (opt-out: `-NoSyncViaRules` / `--no-sync-via-rules`).
 5. **Windows `MAX_PATH` (260-char) guard:** Long project names repeated across `.eprj3` nested directories break copy/import on Windows. The script uses ultra-short staging paths and trims overly long identifiers cleanly.

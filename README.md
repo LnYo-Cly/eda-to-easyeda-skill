@@ -2,6 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
+[![CI](https://github.com/LnYo-Cly/eda-to-easyeda-skill/actions/workflows/ci.yml/badge.svg)](https://github.com/LnYo-Cly/eda-to-easyeda-skill/actions/workflows/ci.yml)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](LICENSE)
 [![Platform: Windows | macOS | Linux](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)](#requirements)
 [![Dependencies: Zero Python / Zero Node](https://img.shields.io/badge/Runtime-Zero%20Python%20%7C%20Zero%20Node-brightgreen.svg)](#requirements)
@@ -69,11 +70,11 @@ Once installed, talk to your AI agent naturally:
 # 1. 1-second environment diagnostics
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" -Doctor
 
-# 2. Batch convert + CBB + optional DRC + resume
+# 2. Batch convert + CBB + optional DRC breakdown + resume + deliverable.zip pack
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
   -InputPath "C:\path\to\boards.zip" `
   -OutputDir "C:\path\to\out" `
-  -Cbb -RunDrc -Resume
+  -Cbb -RunDrc -Resume -Pack
 
 # 3. Direct .epro2 -> CBB .epro2 batch patcher (no client launch; also syncs AD default via rules & SCH-PCB footprints)
 powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
@@ -88,11 +89,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File ".\scripts\convert.ps1" `
 # 1. 1-second environment diagnostics
 bash ./scripts/convert.sh --doctor
 
-# 2. Batch convert + CBB + optional DRC + resume
+# 2. Batch convert + CBB + optional DRC breakdown + resume + deliverable.zip pack
 bash ./scripts/convert.sh \
   --input "/path/to/boards.zip" \
   --output "/path/to/out" \
-  --cbb --drc --resume
+  --cbb --drc --resume --pack
 
 # 3. Direct .epro2 -> CBB .epro2 batch patcher (no client launch; also syncs AD default via rules & SCH-PCB footprints)
 bash ./scripts/convert.sh \
@@ -107,7 +108,7 @@ bash ./scripts/convert.sh \
 
 | External EDA | File Extensions | Behavior |
 | :--- | :--- | :--- |
-| **Altium Designer** | `.SchDoc`, `.PcbDoc`, legacy OLE2 `.Sch` | Imports SCH + PCB into one project & binds both to the same Board |
+| **Altium Designer** | `.SchDoc`, `.PcbDoc`, legacy OLE2 `.Sch` | Imports all SCH sheets + PCB into one project & binds both to the same Board |
 | **Protel** | Legacy ASCII `.Sch`, `.Pcb` | Imported via `Protel` |
 | **KiCad** | `.kicad_pro`, `.kicad_sch`, `.kicad_pcb` | Packaged cleanly and imported via `KiCad` |
 | **EAGLE** | `.sch`, `.brd` | Magic-byte verified as EAGLE (disambiguated from Allegro `.brd`) |
@@ -123,7 +124,7 @@ bash ./scripts/convert.sh \
 
 Driving raw EDA CLI commands from scratch with an LLM on a batch of 20+ boards wastes tokens and repeatedly hits subtle pitfalls. This skill follows **Deterministic Spine + AI at the Edges**:
 
-- **Zero-token deterministic scripts** handle recursive extraction, format/magic-byte detection, client read-whitelist staging, Windows 260-char `MAX_PATH` protection, paired Schematic↔PCB Board binding repair, automatic **SCH↔PCB footprint linking** (eliminating `MISSFOOTPRINT` errors after sequential import, with deterministic cloning for shared symbols), surgical **Altium factory-default `RoutingVias` (`50/28 mil`) rule sync** (eliminating false via DRC floods without touching physical vias or relaxing safety clearances), `project2.json` CBB patching (`cbb_project: true`), client-side re-import verification, optional SCH/PCB DRC checks, and HTML dashboard generation.
+- **Zero-token deterministic scripts** handle recursive extraction, format/magic-byte detection, fail-fast client bridge check, client read-whitelist staging, Windows 260-char `MAX_PATH` protection, multi-sheet SCH + PCB import & Board binding repair, automatic **SCH↔PCB footprint linking** (eliminating `MISSFOOTPRINT` errors after sequential import, with deterministic cloning for shared symbols), surgical **Altium factory-default `RoutingVias` (`50/28 mil`) rule sync** (eliminating false via DRC floods without touching physical vias or relaxing safety clearances), `project2.json` CBB patching (`cbb_project: true`), client-side re-import verification, optional SCH/PCB DRC audits with per-rule violation breakdowns, HTML dashboard generation, and one-flag `deliverable.zip` packaging (`--pack`).
 - **Your AI Agent** handles intent confirmation, exception diagnosis (missing PCBs, Cadence binaries, DRC findings), and optional hardware follow-up tasks.
 
 ---
@@ -142,9 +143,10 @@ Driving raw EDA CLI commands from scratch with an LLM on a batch of 20+ boards w
 
 ```text
 <output_dir>/
-├── REPORT.md                 # Markdown conversion, CBB, and DRC summary table
-├── dashboard.html            # Self-contained offline visual review dashboard
+├── REPORT.md                 # Markdown conversion, CBB, and DRC breakdown report
+├── dashboard.html            # Self-contained offline visual review dashboard (with expandable DRC details)
 ├── conversion_report.json    # Machine-readable audit log (also powers --resume)
+├── deliverable.zip           # Optional shareable bundle (when -Pack / --pack is set)
 ├── sources/                  # Normalized extracted source tree
 └── output/
     ├── eprj3/<group>/<id>/   # EasyEDA Pro folder projects (PCB bound to Board)
