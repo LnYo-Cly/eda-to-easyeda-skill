@@ -2049,6 +2049,10 @@ try {
     # Query client's own projectsPaths at runtime (never hardcode username/edition dir)
     $envArgsJson = (@{ action = 'env' } | ConvertTo-Json -Compress)
     $envRes = Invoke-ProcessUtf8 -FileName $client.Executable -ArgList @('invoke', '--session', $sid, '--timeout', '30000', '--args', $envArgsJson, '--code-file', $ConvertJsPath) -WaitMs 45000
+    if ($envRes.Json -and $envRes.Json.ok -and $envRes.Json.value.PSObject.Properties['needsOfflineMode'] -and
+        $envRes.Json.value.needsOfflineMode) {
+        throw 'NEEDS_OFFLINE_MODE: Full online mode detected. Save your work, switch the desktop client to Offline mode, then retry.'
+    }
     $clientProjectsRoot = ''
     if ($envRes.Json -and $envRes.Json.ok -and $envRes.Json.value.projectsPaths.ok -and @($envRes.Json.value.projectsPaths.value).Count -gt 0) {
         $clientProjectsRoot = [string]$envRes.Json.value.projectsPaths.value[0]
