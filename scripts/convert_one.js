@@ -35,10 +35,13 @@ async function readCleanFile(absPath, cleanName, mime) {
 }
 
 if (action === 'env') {
+  const isHalfOffline = eda.sys_Environment.isHalfOfflineMode();
   return {
     version: eda.sys_Environment.getEditorCurrentVersion(),
     isClient: eda.sys_Environment.isClient(),
-    isHalfOffline: eda.sys_Environment.isHalfOfflineMode(),
+    isHalfOffline,
+    needsOfflineMode: !isHalfOffline && typeof eda.sys_Environment.isOnlineMode === 'function'
+      && eda.sys_Environment.isOnlineMode(),
     edaPath: await safeCall(() => eda.sys_FileSystem.getEdaPath()),
     projectsPaths: await safeCall(() => eda.sys_FileSystem.getProjectsPaths()),
   };
@@ -253,7 +256,8 @@ if (action === 'verify_cbb') {
               await eda.sch_Document.waitForAllDocsConsistent({ timeoutMs: 30000 }).catch(() => null);
             }
             const raw = await eda.sch_Drc.check(true, false, true);
-            const list = Array.isArray(raw) ? raw : [];
+            if (!Array.isArray(raw)) throw new Error('Missing schematic DRC results');
+            const list = raw;
             let fatal = 0, errors = 0, warnings = 0;
             const ruleCounts = {};
             for (const item of list) {
@@ -286,13 +290,25 @@ if (action === 'verify_cbb') {
             const docReady = await eda.dmt_EditorControl.waitForDocumentReady(tabId, 45000);
             if (!docReady) throw new Error('waitForDocumentReady timed out for PCB');
             if (eda.pcb_Drc && typeof eda.pcb_Drc.checkDetailed === 'function') {
-              const det = await eda.pcb_Drc.checkDetailed({ includeGroups: true, includeViolations: true, maxViolations: 500 });
+              // Count actual violations rather than nested groups or a capped sample.
+              const det = await eda.pcb_Drc.checkDetailed({ includeGroups: true, includeViolations: true });
+              if (!det || !['passed', 'failed'].includes(det.state) ||
+                  !Number.isInteger(det.totalCount) || det.totalCount < 0 ||
+                  !Number.isInteger(det.failedItems) || det.failedItems < 0) {
+                throw new Error('Incomplete PCB DRC summary');
+              }
+              if (!Array.isArray(det.violations) || det.violations.length !== det.totalCount) {
+                throw new Error('Incomplete PCB DRC violation list');
+              }
               const groups = Array.isArray(det.groups)
                 ? det.groups.slice().sort((a, b) => (b.count || 0) - (a.count || 0)).slice(0, 8)
                 : [];
-              const viols = Array.isArray(det.violations) ? det.violations : [];
-              const bdMap = {};
+              const viols = det.violations;
+              const violationTypes = Object.create(null);
+              const bdMap = Object.create(null);
               for (const v of viols) {
+                const type = v && v.errorType || 'Unknown';
+                violationTypes[type] = (violationTypes[type] || 0) + 1;
                 const rn = (v && v.ruleName) ? String(v.ruleName) : 'DRC';
                 const t1 = (v && v.obj1Type) ? String(v.obj1Type) : '';
                 const t2 = (v && v.obj2Type) ? String(v.obj2Type) : '';
@@ -305,7 +321,8 @@ if (action === 'verify_cbb') {
                 .map(([category, count]) => ({ category, count }));
               return {
                 state: det.state || 'unknown',
-                passed: det.state === 'passed' || (det.totalCount === 0 && (det.failedItems || 0) === 0),
+                passed: det.state === 'passed' && det.totalCount === 0 && det.failedItems === 0,
+                violationTypes,
                 totalCount: Number(det.totalCount || 0),
                 failedItems: Number(det.failedItems || 0),
                 sampledCount: viols.length,
@@ -314,7 +331,8 @@ if (action === 'verify_cbb') {
               };
             }
             const legacy = await eda.pcb_Drc.check(true, false, true);
-            const arr = Array.isArray(legacy) ? legacy : [];
+            if (!Array.isArray(legacy)) throw new Error('Missing legacy PCB DRC results');
+            const arr = legacy;
             return {
               state: arr.length === 0 ? 'passed' : 'failed',
               passed: arr.length === 0,

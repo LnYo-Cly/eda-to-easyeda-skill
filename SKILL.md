@@ -19,6 +19,12 @@ Convert single or batched external EDA projects into **EasyEDA Pro / JLCEDA Pro 
 
 > **Design philosophy:** Deterministic steps (recursive extraction, format detection, safe short-path staging, CLI import/export, Board binding, SCH↔PCB footprint linking, untouched AD default via-rule sync, CBB patching, verification, reporting) run inside zero-dependency scripts (**0 tokens, repeatable, fast**). The AI agent handles user intent, pre-flight checks, exception guidance, and optional post-processing (visual inspection, LCSC part matching, CBB ports, DRC).
 
+## Resuming a local import
+
+If a conversion reports `NEEDS_OFFLINE_MODE`, pause and ask the user to save their work and switch the desktop client to Offline mode. Preserve their sessions and never change the mode on their behalf. After confirmation, run the platform's doctor command, then retry the original command with the same input and options once the client is connected. If still blocked, report the new error. Half-Offline mode and file-only CBB processing remain supported.
+
+Treat a failed DRC call (`ok: false`) as an unavailable check. Report the error instead of counting it as zero violations. For detailed PCB results, use `violationTypes` for counts by type and `topGroups` for the editor's group hierarchy.
+
 ## Prerequisites
 
 - **EasyEDA Pro** (international: `easyeda-pro`) or **JLCEDA Pro** (mainland China: `lceda-pro`) **desktop client v4.1.70+** (v4.1.118+ recommended), running in **Half-Offline** or **Offline** mode.

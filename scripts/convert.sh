@@ -1901,6 +1901,10 @@ SESSION_ID="$(json_get "$OPEN_JSON" "value.sessionId")"
 echo "[INFO] Opened headless session: ${SESSION_ID}"
 
 ENV_JSON="$("$CLIENT_EXE" invoke --session "$SESSION_ID" --timeout 30000 --args '{"action":"env"}' --code-file "$CONVERT_JS")"
+if [ "$(json_get "$ENV_JSON" "value.needsOfflineMode")" = "true" ]; then
+  echo "[ERROR] NEEDS_OFFLINE_MODE: Full online mode detected. Save your work, switch the desktop client to Offline mode, then retry." >&2
+  exit 1
+fi
 CLIENT_PROJECTS_ROOT="$(json_get "$ENV_JSON" "value.projectsPaths.value.0")"
 if [ -z "$CLIENT_PROJECTS_ROOT" ]; then
   if [ "$CLIENT_DIST" = "easyeda-pro" ]; then
